@@ -19,8 +19,9 @@ import os
 import random
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from typing import Any
 
 import pytest
 from semantics_cases import ALL
@@ -63,29 +64,39 @@ def python_matcher() -> Iterator[None]:
         _bridge.native = saved
 
 
-def run(case: Case, native: bool, steps: int | None = None, entries: int | None = None) -> tuple[str, list[int]]:
-    """The rendered result of a case and the steps each budget it drew on
-    had left (none when the budget ran out)."""
+def run(
+    case: Case, native: bool, steps: int | None = None, entries: int | None = None
+) -> tuple[str, list[tuple[int, int]]]:
+    """The rendered result of a case and, for each budget it drew on, the
+    steps left and the entry limit (none when the budget ran out)."""
     op, pattern, flags, text, extra = case
     # Every operation draws its budget from RegExp._budget, except a single
     # native exec, test or search, which computes it inline (RegExp._once):
-    # for those, record what the native call returned.
-    budgets: list[_vm.Budget | int] = []
+    # for those, record what the native call returned and the entry limit
+    # it was given.
+    budgets: list[_vm.Budget | tuple[int, int]] = []
     original = _regexp.RegExp._budget
     original_exec = _regexp._native_exec
+    original_exec_ascii = _regexp._native_exec_ascii
 
     def recording(self: _regexp.RegExp, text: _regexp._Text) -> _vm.Budget:
         b = original(self, text)
         budgets.append(b)
         return b
 
-    def recording_exec(*args: object) -> tuple[list[int] | None, int]:
+    def recording_exec(*args: Any) -> tuple[list[int] | None, int]:
         regs, left = original_exec(*args)
-        budgets.append(left)
+        budgets.append((left, args[5]))
+        return regs, left
+
+    def recording_exec_ascii(*args: Any) -> tuple[list[int] | None, int]:
+        regs, left = original_exec_ascii(*args)
+        budgets.append((left, args[5]))
         return regs, left
 
     _regexp.RegExp._budget = recording  # type: ignore[method-assign]
     _regexp._native_exec = recording_exec
+    _regexp._native_exec_ascii = recording_exec_ascii
     try:
         if native:
             got = render(op, pattern, flags, text, extra, steps, entries)
@@ -95,7 +106,8 @@ def run(case: Case, native: bool, steps: int | None = None, entries: int | None 
     finally:
         _regexp.RegExp._budget = original  # type: ignore[method-assign]
         _regexp._native_exec = original_exec
-    left = [] if got == "BUDGET" else [b if isinstance(b, int) else b.steps for b in budgets]
+        _regexp._native_exec_ascii = original_exec_ascii
+    left = [] if got == "BUDGET" else [b if isinstance(b, tuple) else (b.steps, b.max_entries) for b in budgets]
     return got, left
 
 
@@ -137,7 +149,7 @@ def compare(case: Case, boundary: bool) -> list[str]:
         if py[0] != "BUDGET" and py[1]:
             # Budgets around what the operation used: exactly that much, one
             # step less, and half.
-            used = run(case, False, 10**12)[1][-1]
+            used = run(case, False, 10**12)[1][-1][0]
             used = 10**12 - used
             configs += [(f"steps={s}", s, None) for s in sorted({max(used - 1, 1), max(used, 1), max(used // 2, 1)})]
     for name, steps, entries in configs:
@@ -351,3 +363,99 @@ def test_literal_prefixes(case: tuple[str, ...]) -> None:
     full: Case = (case[0], case[1], case[2], case[3], case[4] if len(case) > 4 else None)
     assert R.compile(full[1], full[2])._program.prefix, "the case must exercise a literal prefix"
     check([full], 1)
+
+
+def test_exec_ascii_takes_what_python_sends_it() -> None:
+    # RegExp._once sends strings of up to _ASCII_MAX characters; the native
+    # side takes exactly those (and none longer, which it would match with
+    # the GIL held).
+    prog = R.compile("a")._native
+    n = _regexp._ASCII_MAX
+    regs, _ = _bridge.native.exec_ascii(prog, "b" * (n - 1) + "a", 0, False, 10**9, 10**9, 0)
+    assert regs == [n - 1, n]
+    with pytest.raises(ValueError, match="short ASCII"):
+        _bridge.native.exec_ascii(prog, "b" * (n + 1), 0, False, 10**9, 10**9, 0)
+    with pytest.raises(ValueError, match="short ASCII"):
+        _bridge.native.exec_ascii(prog, "\N{GREEK SMALL LETTER ALPHA}", 0, False, 10**9, 10**9, 0)
+
+
+def test_an_ascii_input_reads_the_string_in_place() -> None:
+    # Input.ascii reads an ASCII str where it lies instead of copying it; it
+    # must match exactly as the copied bytes do, and refuse anything else
+    # (UTF-8 would give such a string more bytes than characters).
+    prog = R.compile(r"\b(\w+)c\b", "g")._native
+    text = "ab abc " * 3000 + "xyzc"
+    copied = _bridge.native.Input(text.encode("ascii"), 1)
+    in_place = _bridge.native.Input.ascii(text)
+    assert len(in_place) == len(copied) == len(text)
+    for start in (0, 5, len(text) - 4):
+        for sticky in (False, True):
+            want = _bridge.native.exec(prog, copied, start, sticky, 10**9, 10**9, 0)
+            assert _bridge.native.exec(prog, in_place, start, sticky, 10**9, 10**9, 0) == want
+    want_all = _bridge.native.exec_all(prog, copied, 0, False, 10**9, 10**9, 10**9, 0)
+    assert _bridge.native.exec_all(prog, in_place, 0, False, 10**9, 10**9, 10**9, 0) == want_all
+    for bad in ["\N{GREEK SMALL LETTER ALPHA}", "abc\x80", "\N{GRINNING FACE}"]:
+        with pytest.raises(ValueError, match="ASCII"):
+            _bridge.native.Input.ascii(bad)
+
+
+@pytest.mark.parametrize("flags", ["", "g", "y", "gy"])
+def test_ascii_fast_path_tracks_last_index(flags: str) -> None:
+    # exec on short ASCII strings skips preparing the string; last_index must
+    # behave exactly as on the general path (a longer string takes that one).
+    for text in ["xaxa" * 3, "xaxa" * 5000]:
+        native = R.compile("a", flags)
+        with python_matcher():
+            python = R.compile("a", flags)
+        for r in (native, python):
+            r.last_index = 1
+        for _ in range(8):
+            got = native.exec(text)
+            want = python.exec(text)
+            assert (None if got is None else got.span()) == (None if want is None else want.span())
+            assert native.last_index == python.last_index
+
+
+@pytest.mark.parametrize("flags", ["g", "y", "gy"])
+def test_ascii_fast_path_starts_inside_a_surrogate_pair(flags: str) -> None:
+    # Without u/v a match can end between the halves of a surrogate pair,
+    # leaving last_index with no Python value. The next exec, here on a
+    # short ASCII string, must start at that code unit.
+    lead = chr(0xD83D)
+    face = "\N{GRINNING FACE}"
+    results = []
+    for matcher in (nullcontext(), python_matcher()):
+        with matcher:
+            r = R.compile(lead + "|.", flags)
+        first = r.exec(face)
+        assert first is not None
+        with pytest.raises(R.SurrogateSplitError):
+            r.last_index  # noqa: B018
+        second = r.exec("ab")
+        results.append(None if second is None else (second.span(), second[0]))
+    assert results == [((1, 2), "b")] * 2
+
+
+@pytest.mark.parametrize(
+    ("op", "flags", "extra"), [("a", "g", None), ("m", "g", None), ("r", "g", "<$1>"), ("s", "", "-1")]
+)
+def test_many_matches_in_one_call_at_the_entry_limit(op: str, flags: str, extra: str | None) -> None:
+    # match_all, match, replace and split find every match in one native
+    # call, reusing the matcher's registers, undo log and stacks. Nothing
+    # from one match may stay behind to count against the entry limit of a
+    # later one. Entries are checked every 4,096 steps, so 1,000 short
+    # matches are followed by one long failing attempt, and the limit is
+    # the least the pure-Python matcher completes with. The step limit is
+    # out of the way, so that the failure memo never has to be kept on.
+    case: Case = (op, "(a)|bx+y", flags, "a" * 1000 + "b" + "x" * 6000, extra)
+    steps = 10**9
+    lo, hi = 1, 10**6
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if run(case, False, steps, mid)[0] == "BUDGET":
+            lo = mid + 1
+        else:
+            hi = mid
+    assert lo < 100
+    for entries in {max(lo - 1, 1), lo}:
+        assert run(case, True, steps, entries) == run(case, False, steps, entries), entries

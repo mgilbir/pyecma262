@@ -130,9 +130,14 @@ directly; a budget therefore runs out at the same point on either.
 The string crosses once per `_Text` as bytes of a fixed width: its ASCII bytes,
 its UTF-16 code units when it has no astral characters (without `u`/`v`), its
 code points when it has no surrogates (with them), and otherwise the mapped
-characters as 32-bit values. Rust copies them into its own array, so nothing
-depends on CPython's string layout. Calls on inputs of 16,384 characters or
-more release the GIL.
+characters as 32-bit values. Rust copies them into its own array, except an
+ASCII string's: the `Input` holds a reference to the `str` and reads the UTF-8
+form the C API gives (`PyUnicode_AsUTF8AndSize`, through PyO3's
+`PyBackedStr`), which for an ASCII string is the string's own storage. Nothing
+depends on CPython's string layout either way, and no `unsafe` code is
+involved. Not copying matters beyond the copy itself: two fresh megabyte
+buffers per call can cost more in page faults than the search. Calls on
+inputs of 16,384 characters or more release the GIL.
 
 Crossing back costs more than crossing in, so the native matcher does as much
 as it can per call. When the matcher's characters are the string's own (every
@@ -144,7 +149,27 @@ stops early pays little; when the budget runs out inside a batch, the matches
 found before that point are yielded first and the error comes after them, as
 it would one match at a time. A replacement function, and strings in the
 mapped form, go through Python. A single `exec`, `test` or `search` is one
-native call with the budget computed inline.
+native call with the budget computed inline, and a string of ASCII
+characters shorter than 16,384 is not prepared at all: Rust borrows it the
+same way for the length of the call (its indices are matcher indices), and a
+`_Text` is built only for a match that needs one. The registers, undo log,
+backtracking stack and failure memo are allocated once per call and reused
+for every start position and every match of a `g` operation.
+
+Compiling stays in Python, so `compile` caches its programs: the 512 most
+recently used, keyed by pattern, flags, syntax and whether the native
+matcher is loaded, for patterns of at most 4,096 characters given as plain
+`str`. A program is immutable once built, so sharing it between `RegExp`
+objects is safe. Quantifiers compile to counted loops rather than copies, so
+a program grows with its pattern; filled with 512 distinct patterns built to
+make large programs (4,000 characters of `v`-mode set differences), the cache
+held about 55 MB.
+
+The wheel is built for the stable ABI, which free-threaded Pythons cannot
+load; on those the build makes a wheel for that interpreter alone. The
+module declares that it does not need the GIL, and its programs are frozen.
+A `RegExp`, like its JavaScript counterpart, holds `last_index` and must not
+be used from two threads at once.
 
 Programs are validated when they are built (every jump, register, matcher,
 table and trie index in range, repetition bounds, a `MATCH` at the end,
@@ -165,7 +190,9 @@ every pyclass at an alignment of 16 or less.
 
 The compiler records two things every match must begin with: the characters
 of the `CHAR` instructions that open the program (past any `SAVE`s), and a set
-containing every possible first character. Outside sticky mode both matchers
+containing every possible first character. Assertions and lookarounds consume
+nothing, so the set looks through them: the first character of `\b(?=a)\w`
+is a word character. Outside sticky mode both matchers
 skip ahead to the next position where the prefix occurs, or failing a prefix,
 where the first character can match, before trying a start. Skipping costs no
 steps, and since both skip to the same places, step counts stay identical.

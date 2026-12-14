@@ -17,11 +17,22 @@ class Program:
 
 class Input:
     def __init__(self, data: bytes, width: int) -> None: ...
+    @staticmethod
+    def ascii(s: str) -> Input: ...
     def __len__(self) -> int: ...
 
 def exec(
     prog: Program,
     subject: Input,
+    start: int,
+    sticky: bool,
+    steps: int,
+    max_entries: int,
+    memo_after: int,
+) -> tuple[list[int] | None, int]: ...
+def exec_ascii(
+    prog: Program,
+    s: str,
     start: int,
     sticky: bool,
     steps: int,

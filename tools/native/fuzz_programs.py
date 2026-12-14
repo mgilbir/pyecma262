@@ -65,6 +65,8 @@ def main() -> int:
         native.Input("a\N{LATIN SMALL LETTER E WITH ACUTE}\N{GRINNING FACE}b".encode("utf-32-le"), 4),
         native.Input(("ab" + chr(0xD83D)).encode("utf-16-le", "surrogatepass"), 2),
         native.Input(b"", 1),
+        native.Input.ascii("ab\nbaa a"),
+        native.Input.ascii(""),
     ]
     accepted = runs = internal = 0
     for _ in range(args.programs):

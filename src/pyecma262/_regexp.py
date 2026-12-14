@@ -15,6 +15,7 @@ surrogate halves as lone surrogate code points.
 
 from __future__ import annotations
 
+import functools
 import re as _re
 import sys
 from array import array
@@ -30,6 +31,35 @@ from ._flags import Flags
 from ._parser import Syntax
 
 _native_exec: Any = None if _bridge.native is None else _bridge.native.exec
+_native_exec_ascii: Any = None if _bridge.native is None else _bridge.native.exec_ascii
+# The longest string _native_exec_ascii takes (the native DETACH_AT, less one).
+_ASCII_MAX = (1 << 14) - 1
+
+# Compiled programs are immutable, so RegExp objects with the same pattern,
+# flags and syntax share them (each keeps its own last_index). Long patterns
+# are not cached, which bounds what the cache holds.
+_COMPILE_CACHE_SIZE = 512
+_MAX_CACHED_PATTERN = 4096
+
+
+def _compile(pattern: str, flags: Flags, syntax: Syntax, native: bool) -> tuple[C.Program, Any]:
+    """The compiled program, and its native form when ``native``."""
+    program = C.compile_pattern(P.parse(pattern, flags, syntax), flags.unicode_mode)
+    return program, (_bridge.to_native(program) if native else None)
+
+
+_compiled = functools.lru_cache(maxsize=_COMPILE_CACHE_SIZE)(_compile)
+
+
+def _read_flags(flags: str | Flags) -> tuple[Flags, bool, bool, bool]:
+    """The flags, parsed and checked, and the g, y and u-or-v tests."""
+    parsed = flags if isinstance(flags, Flags) else Flags.parse(flags)
+    if parsed & Flags.UNICODE and parsed & Flags.UNICODE_SETS:
+        raise RegExpSyntaxError("the u and v flags cannot be combined")
+    return parsed, bool(parsed & Flags.GLOBAL), bool(parsed & Flags.STICKY), parsed.unicode_mode
+
+
+_flag_info = functools.lru_cache(maxsize=256)(_read_flags)
 
 _SURROGATE = _re.compile("[\ud800-\udfff]")
 
@@ -105,17 +135,18 @@ class _Text:
         if inp is None:
             form = self._form
             if form == 1:
-                data, width = self.s.encode("ascii"), 1
+                # Read in place, without a copy.
+                inp = _bridge.native.Input.ascii(self.s)
             elif form == 4:
-                data, width = self.s.encode("utf-32-le"), 4
+                inp = _bridge.native.Input(self.s.encode("utf-32-le"), 4)
             elif form == 2:
-                data, width = self.s.encode("utf-16-le", "surrogatepass"), 2
+                inp = _bridge.native.Input(self.s.encode("utf-16-le", "surrogatepass"), 2)
             else:
                 packed = array(_U32_TYPECODE, self.chars)
                 if sys.byteorder == "big":
                     packed.byteswap()
-                data, width = packed.tobytes(), 4
-            inp = self._input = _bridge.native.Input(data, width)
+                inp = _bridge.native.Input(packed.tobytes(), 4)
+            self._input = inp
         return inp
 
     def _map(self, units: list[int]) -> list[int]:
@@ -385,23 +416,25 @@ class RegExp:
             raise TypeError(f"pattern must be a str, not {type(pattern).__name__}")
         if not isinstance(syntax, Syntax):
             raise TypeError("syntax must be a pyecma262.Syntax")
-        parsed_flags = flags if isinstance(flags, Flags) else Flags.parse(flags)
-        if parsed_flags & Flags.UNICODE and parsed_flags & Flags.UNICODE_SETS:
-            raise RegExpSyntaxError("the u and v flags cannot be combined")
+        if type(flags) is str or type(flags) is Flags:
+            parsed_flags, global_, sticky, unicode = _flag_info(flags)
+        else:
+            parsed_flags, global_, sticky, unicode = _read_flags(flags)
         for name, value in (("step_limit", step_limit), ("entry_limit", entry_limit)):
             if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value <= 0):
                 raise ValueError(f"{name} must be a positive int or None")
         self._pattern = pattern
         self._flags = parsed_flags
         self._syntax = syntax
-        ast = P.parse(pattern, parsed_flags, syntax)
-        self._program = C.compile_pattern(ast, parsed_flags.unicode_mode)
-        self._native = None if _bridge.native is None else _bridge.to_native(self._program)
+        if type(pattern) is str and len(pattern) <= _MAX_CACHED_PATTERN:
+            self._program, self._native = _compiled(pattern, parsed_flags, syntax, _bridge.native is not None)
+        else:
+            self._program, self._native = _compile(pattern, parsed_flags, syntax, _bridge.native is not None)
         # Flag tests as plain booleans: IntFlag operations are slow.
-        self._global = bool(parsed_flags & Flags.GLOBAL)
-        self._sticky = bool(parsed_flags & Flags.STICKY)
-        self._tracks = self._global or self._sticky
-        self._unicode = parsed_flags.unicode_mode
+        self._global = global_
+        self._sticky = sticky
+        self._tracks = global_ or sticky
+        self._unicode = unicode
         self._last_index = 0
         self._last_unit: int | None = None
         self._step_limit = step_limit
@@ -507,28 +540,32 @@ class RegExp:
         return text
 
     def _budget(self, text: _Text) -> _vm.Budget:
-        steps = self._step_limit
-        if steps is None:
-            steps = DEFAULT_STEP_LIMIT + STEPS_PER_CHARACTER * text.n
-        entries = self._entry_limit
-        if entries is None:
-            entries = DEFAULT_ENTRY_LIMIT + 2 * text.n
-        return _vm.Budget(steps, entries)
+        return _vm.Budget(*self._limits(text.n))
+
+    def _seek(self, text: _Text, start: int, sticky: bool) -> int:
+        """Where a search from ``start`` can first match, as far as the
+        literal prefix every match begins with shows, or -1 when it cannot
+        match at all. The Python matcher skips to the same place at no cost
+        in steps, so finding it with ``str.find`` first changes nothing but
+        the time taken: no match is found without building the character
+        list. The native matcher does not use it: converting the string and
+        searching with ``memmem`` is several times faster than ``str.find``."""
+        program = self._program
+        if not program.prefix or sticky or text.v2p is not None:
+            return start
+        i = text.s.find(program.prefix_str, start)
+        if i < 0 or i > text.n - program.min_length:
+            return -1
+        return i
 
     def _run(self, text: _Text, start: int, sticky: bool, budget: _vm.Budget) -> list[int] | None:
         """One match from ``start``, on whichever matcher is in use."""
         prog = self._native
         if prog is None:
-            program = self._program
-            hay = text.s if text.v2p is None else None
-            if hay is not None and program.prefix and not sticky:
-                # Without the prefix there is no match, and no step is taken:
-                # say so before building the character list.
-                i = hay.find(program.prefix_str, start)
-                if i < 0 or i > text.n - program.min_length:
-                    return None
-                start = i
-            return _vm.execute(program, text.chars, start, sticky, budget, hay)
+            start = self._seek(text, start, sticky)
+            if start < 0:
+                return None
+            return _vm.execute(self._program, text.chars, start, sticky, budget, text.s if text.v2p is None else None)
         regs: list[int] | None
         left: int
         regs, left = _bridge.native.exec(
@@ -581,29 +618,57 @@ class RegExp:
             self._write_last(text, 0 if regs is None else regs[1])
         return regs
 
-    def _once(self, string: str, tracks: bool) -> tuple[_Text, list[int] | None]:
+    def _once(self, string: str, tracks: bool, want_text: bool = True) -> tuple[_Text | None, list[int] | None]:
         """One match, as RegExpBuiltinExec finds it when ``tracks`` (reading
         and writing ``last_index`` under ``g`` or ``y``), or from 0 without
-        touching ``last_index``. The native path is written out in full: it
-        is what a single exec, test or search costs."""
-        text = self._text(string)
+        touching ``last_index``: the prepared string (None when there is no
+        match, or when not ``want_text`` and it was not needed; a short ASCII
+        string's indices are its matcher indices) and the registers. The
+        native paths are written out in full: they are what a single exec,
+        test or search costs."""
         prog = self._native
         if prog is None:
+            text = self._text(string)
             budget = self._budget(text)
             if tracks:
                 return text, self._builtin_exec(text, budget)
             return text, self._exec_at(text, 0, budget)
+        cached = self._cache
+        if cached is not None and cached.s is string:
+            text = cached
+        elif type(string) is str and len(string) <= _ASCII_MAX and string.isascii():
+            # A short ASCII string is matched in place, without preparing it:
+            # its indices are matcher indices.
+            n = len(string)
+            if tracks:
+                last = self._last_index if self._last_unit is None else self._last_unit
+            else:
+                last = 0
+            regs: list[int] | None = None
+            if last <= n:
+                # As _limits computes them (a limit is never 0), inline here
+                # and below: these lines are what a single exec costs.
+                steps = self._step_limit or DEFAULT_STEP_LIMIT + STEPS_PER_CHARACTER * n
+                entries = self._entry_limit or DEFAULT_ENTRY_LIMIT + 2 * n
+                left: int
+                regs, left = _native_exec_ascii(prog, string, last, self._sticky, steps, entries, _vm._MEMO_AFTER)
+                if left < 0:
+                    raise _vm.Budget(steps, entries).exceeded()
+            if tracks:
+                self._last_index = 0 if regs is None else regs[1]
+                self._last_unit = None
+            if regs is None or not want_text:
+                return None, regs
+            text = self._cache = _Text(string, self._unicode)
+            return text, regs
+        else:
+            text = self._text(string)
         n = text.n
         last = self._read_last(text) if tracks else 0
-        regs: list[int] | None = None
+        regs = None
         if last <= n:
-            steps = self._step_limit
-            if steps is None:
-                steps = DEFAULT_STEP_LIMIT + STEPS_PER_CHARACTER * n
-            entries = self._entry_limit
-            if entries is None:
-                entries = DEFAULT_ENTRY_LIMIT + 2 * n
-            left: int
+            steps = self._step_limit or DEFAULT_STEP_LIMIT + STEPS_PER_CHARACTER * n
+            entries = self._entry_limit or DEFAULT_ENTRY_LIMIT + 2 * n
             regs, left = _native_exec(prog, text.native_input(), last, self._sticky, steps, entries, _vm._MEMO_AFTER)
             if left < 0:
                 raise _vm.Budget(steps, entries).exceeded()
@@ -611,16 +676,29 @@ class RegExp:
             self._write_last(text, 0 if regs is None else regs[1])
         return text, regs
 
+    def _limits(self, n: int) -> tuple[int, int]:
+        """The step and entry budgets of an operation on ``n`` characters."""
+        steps = self._step_limit
+        if steps is None:
+            steps = DEFAULT_STEP_LIMIT + STEPS_PER_CHARACTER * n
+        entries = self._entry_limit
+        if entries is None:
+            entries = DEFAULT_ENTRY_LIMIT + 2 * n
+        return steps, entries
+
     # ------------------------------------------------------------ methods
 
     def exec(self, string: str) -> Match | None:
         """``RegExp.prototype.exec``: the next match, or None."""
         text, regs = self._once(string, self._tracks)
-        return None if regs is None else Match(self, text, regs)
+        if regs is None:
+            return None
+        assert text is not None
+        return Match(self, text, regs)
 
     def test(self, string: str) -> bool:
         """``RegExp.prototype.test``."""
-        return self._once(string, self._tracks)[1] is not None
+        return self._once(string, self._tracks, want_text=False)[1] is not None
 
     def match(self, string: str) -> Match | list[str] | None:
         """``RegExp.prototype[Symbol.match]`` (what ``string.match(re)`` does).
@@ -711,8 +789,11 @@ class RegExp:
 
         ``last_index`` is used as 0 and left unchanged.
         """
-        text, regs = self._once(string, False)
-        return -1 if regs is None else text.to_python(regs[0])
+        text, regs = self._once(string, False, want_text=False)
+        if regs is None:
+            return -1
+        # Without the prepared string, the indices are Python indices.
+        return regs[0] if text is None else text.to_python(regs[0])
 
     def replace(self, string: str, replacement: str | Callable[[Match], str]) -> str:
         """``RegExp.prototype[Symbol.replace]``.

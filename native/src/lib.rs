@@ -15,6 +15,7 @@
 use memchr::memmem;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyBytes, PyList, PyString};
 use std::collections::{HashMap, HashSet};
 
@@ -487,6 +488,9 @@ impl Program {
 // ------------------------------------------------------------------ input
 
 enum Chars {
+    /// An ASCII str, read in place: CPython's UTF-8 view of an ASCII string
+    /// is the string's own storage, so nothing is copied.
+    Ascii(PyBackedStr),
     U8(Vec<u8>),
     U16(Vec<u16>),
     U32(Vec<u32>),
@@ -522,8 +526,25 @@ impl Input {
         Ok(Input { chars })
     }
 
+    /// The characters of an ASCII str, which the Input reads in place
+    /// (holding a reference to it) rather than copying.
+    #[staticmethod]
+    fn ascii(s: &Bound<'_, PyString>) -> PyResult<Self> {
+        let chars: usize = s.len()?;
+        let text: PyBackedStr = s.extract()?;
+        // UTF-8 takes one byte per character exactly when every character
+        // is ASCII.
+        if text.len() != chars {
+            return Err(PyValueError::new_err("Input.ascii takes an ASCII string"));
+        }
+        Ok(Input {
+            chars: Chars::Ascii(text),
+        })
+    }
+
     fn __len__(&self) -> usize {
         match &self.chars {
+            Chars::Ascii(s) => s.len(),
             Chars::U8(v) => v.len(),
             Chars::U16(v) => v.len(),
             Chars::U32(v) => v.len(),
@@ -758,6 +779,17 @@ fn star_memo_scan<T: Ch>(
     (x, x)
 }
 
+/// The buffers one match uses, kept across the matches of one call so that
+/// each match does not allocate them anew. `execute` clears them first.
+#[derive(Default)]
+struct Scratch {
+    regs: Vec<i64>,
+    undo: Vec<(usize, i64)>,
+    stack: Vec<Frame>,
+    barriers: Vec<usize>,
+    memo: Memo,
+}
+
 /// Why a match stopped without an answer.
 enum Stop {
     /// The step or entry budget ran out.
@@ -768,8 +800,9 @@ enum Stop {
     Broken(&'static str),
 }
 
-/// The outcome of one match: the capture registers, or None for no match.
-type Outcome = Result<Option<Vec<i64>>, Stop>;
+/// The outcome of one match: whether it matched (the capture registers are
+/// then the first `ncap` of the scratch registers).
+type Outcome = Result<bool, Stop>;
 
 struct Limits {
     steps: i64,
@@ -778,32 +811,48 @@ struct Limits {
 }
 
 #[allow(clippy::cognitive_complexity)]
-fn execute<T: Ch>(prog: &Program, inp: &[T], mut start: i64, sticky: bool, lim: &mut Limits) -> Outcome {
+fn execute<T: Ch>(
+    prog: &Program,
+    inp: &[T],
+    mut start: i64,
+    sticky: bool,
+    lim: &mut Limits,
+    sc: &mut Scratch,
+) -> Outcome {
     let ops = &prog.ops;
     let plen = ops.len();
     let n = inp.len() as i64;
-    let ncap = prog.ncap;
     let memo_allowed = !prog.has_backrefs;
-    let mut memo = Memo::default();
     let max_entries = lim.max_entries;
     let memo_after = lim.memo_after;
     let mut used: i64 = 0;
     let mut memo_on = memo_allowed && used >= memo_after;
 
-    let mut regs: Vec<i64> = vec![-1; prog.nregs];
-    let mut undo: Vec<(usize, i64)> = Vec::new();
-    let mut stack: Vec<Frame> = Vec::new();
-    let mut barriers: Vec<usize> = Vec::new();
+    let Scratch {
+        regs,
+        undo,
+        stack,
+        barriers,
+        memo,
+    } = sc;
+    regs.clear();
+    regs.resize(prog.nregs, -1);
+    undo.clear();
+    stack.clear();
+    barriers.clear();
+    if memo.len() > 0 {
+        memo.clear();
+    }
 
     let last_start = n - prog.min_length;
     if start > last_start {
-        return Ok(None);
+        return Ok(false);
     }
     let seek = !prog.prefix.is_empty() || prog.first.is_some();
     if seek && !sticky {
         start = find_start(prog, inp, start);
         if start > last_start {
-            return Ok(None);
+            return Ok(false);
         }
     }
     let mut pc: usize = 0;
@@ -866,7 +915,7 @@ fn execute<T: Ch>(prog: &Program, inp: &[T], mut start: i64, sticky: bool, lim: 
                 }
             }
             Op::Split(a, b) => {
-                if !(memo_on && memo.hit(&prog.memo_info[pc], &regs, pc, pos, plen)) {
+                if !(memo_on && memo.hit(&prog.memo_info[pc], regs, pc, pos, plen)) {
                     stack.push(Frame::Alt {
                         pc: *b,
                         pos,
@@ -893,7 +942,7 @@ fn execute<T: Ch>(prog: &Program, inp: &[T], mut start: i64, sticky: bool, lim: 
                 greedy,
                 backward,
             } => {
-                if !(memo_on && memo.hit(&prog.memo_info[pc], &regs, pc, pos, plen)) {
+                if !(memo_on && memo.hit(&prog.memo_info[pc], regs, pc, pos, plen)) {
                     let (lo, hi) = (*lo, *hi);
                     let mt = &prog.matchers[*m];
                     if !*backward {
@@ -903,7 +952,7 @@ fn execute<T: Ch>(prog: &Program, inp: &[T], mut start: i64, sticky: bool, lim: 
                             match (&prog.memo_info[pc], memo_on && hi < 0) {
                                 (Some(info), true) => {
                                     let (scanned, top) =
-                                        star_memo_scan(&mut memo, info, &regs, pc, pos, plen, mt, inp, limit, lo);
+                                        star_memo_scan(memo, info, regs, pc, pos, plen, mt, inp, limit, lo);
                                     tick -= scanned - pos;
                                     p = top;
                                 }
@@ -995,8 +1044,7 @@ fn execute<T: Ch>(prog: &Program, inp: &[T], mut start: i64, sticky: bool, lim: 
                 charge_and_check!();
                 regs[0] = start;
                 regs[1] = pos;
-                regs.truncate(ncap);
-                return Ok(Some(regs));
+                return Ok(true);
             }
             Op::LoopInit(r) => {
                 undo.push((*r, regs[*r]));
@@ -1011,7 +1059,7 @@ fn execute<T: Ch>(prog: &Program, inp: &[T], mut start: i64, sticky: bool, lim: 
                 greedy,
                 exit,
             } => {
-                if !(memo_on && memo.hit(&prog.memo_info[pc], &regs, pc, pos, plen)) {
+                if !(memo_on && memo.hit(&prog.memo_info[pc], regs, pc, pos, plen)) {
                     let count = regs[*r];
                     if count == *hi {
                         pc = *exit;
@@ -1370,14 +1418,14 @@ fn execute<T: Ch>(prog: &Program, inp: &[T], mut start: i64, sticky: bool, lim: 
             undo.clear();
             if sticky || start >= last_start {
                 charge_and_check!();
-                return Ok(None);
+                return Ok(false);
             }
             start += 1;
             if seek {
                 start = find_start(prog, inp, start);
                 if start > last_start {
                     charge_and_check!();
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
             pc = 0;
@@ -1398,6 +1446,7 @@ enum Exec<'a> {
 
 fn dispatch<R>(input: &Input, f: impl FnOnce(Exec<'_>) -> R) -> R {
     match &input.chars {
+        Chars::Ascii(s) => f(Exec::U8(s.as_bytes())),
         Chars::U8(v) => f(Exec::U8(v)),
         Chars::U16(v) => f(Exec::U16(v)),
         Chars::U32(v) => f(Exec::U32(v)),
@@ -1441,13 +1490,15 @@ fn search_all<T: Ch>(
     let mut out = Vec::new();
     let mut last = start;
     let mut found = 0;
+    let mut sc = Scratch::default();
     while found < max && last <= n {
-        match execute(prog, inp, last, sticky, lim) {
+        match execute(prog, inp, last, sticky, lim, &mut sc) {
             Err(stop) => return (out, Some(stop)),
-            Ok(None) => break,
-            Ok(Some(regs)) => {
+            Ok(false) => break,
+            Ok(true) => {
+                let regs = &sc.regs[..prog.ncap];
                 last = if regs[0] == regs[1] { regs[1] + 1 } else { regs[1] };
-                out.extend_from_slice(&regs);
+                out.extend_from_slice(regs);
                 found += 1;
             }
         }
@@ -1465,18 +1516,20 @@ fn split_points<T: Ch>(prog: &Program, inp: &[T], limit: i64, lim: &mut Limits) 
     let mut regs_out = Vec::new();
     let (mut p, mut q) = (0i64, 0i64);
     let mut pieces = 0i64;
+    let mut sc = Scratch::default();
     while q < size {
-        let Some(regs) = execute(prog, inp, q, true, lim)? else {
+        if !execute(prog, inp, q, true, lim, &mut sc)? {
             q += 1;
             continue;
-        };
+        }
+        let regs = &sc.regs[..prog.ncap];
         let e = regs[1].min(size);
         if e == p {
             q += 1;
             continue;
         }
         qs.push(q);
-        regs_out.extend_from_slice(&regs);
+        regs_out.extend_from_slice(regs);
         pieces += per_match;
         if pieces >= limit {
             break;
@@ -1553,15 +1606,54 @@ fn exec(
         if start > n as i64 {
             return Ok((None, lim.steps));
         }
-        let out = dispatch(
-            input,
-            |e| on_chars!(e, inp => execute(prog, inp, start, sticky, &mut lim)),
-        );
+        let out = dispatch(input, |e| {
+            on_chars!(e, inp => {
+                let mut sc = Scratch::default();
+                execute(prog, inp, start, sticky, &mut lim, &mut sc).map(|m| m.then(|| sc.regs[..prog.ncap].to_vec()))
+            })
+        });
         match out {
             Ok(r) => Ok((r, lim.steps)),
             Err(stop) => Ok((None, left(&lim, Some(stop))?)),
         }
     })
+}
+
+/// `exec` on an ASCII Python string, matched in place: CPython keeps an ASCII
+/// string's characters as bytes, which PyO3 lends without copying. For short
+/// strings only (below the size at which matching releases the GIL), so the
+/// borrow lasts no longer than the call. A string that is not ASCII is a
+/// ValueError; pyecma262 checks before calling.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn exec_ascii(
+    prog: &Bound<'_, Program>,
+    s: &Bound<'_, PyString>,
+    start: i64,
+    sticky: bool,
+    steps: i64,
+    max_entries: i64,
+    memo_after: i64,
+) -> PyResult<(Option<Vec<i64>>, i64)> {
+    let prog = prog.get();
+    let text = s.to_str()?;
+    let inp = text.as_bytes();
+    if !inp.is_ascii() || inp.len() >= DETACH_AT {
+        return Err(PyValueError::new_err("exec_ascii takes a short ASCII string"));
+    }
+    let mut lim = Limits {
+        steps,
+        max_entries,
+        memo_after,
+    };
+    if start > inp.len() as i64 {
+        return Ok((None, lim.steps));
+    }
+    let mut sc = Scratch::default();
+    match execute(prog, inp, start, sticky, &mut lim, &mut sc) {
+        Ok(m) => Ok((m.then(|| sc.regs[..prog.ncap].to_vec()), lim.steps)),
+        Err(stop) => Ok((None, left(&lim, Some(stop))?)),
+    }
 }
 
 /// Up to `max_matches` matches of a global search from `start`: `(flat registers,
@@ -1826,6 +1918,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Program>()?;
     m.add_class::<Input>()?;
     m.add_function(wrap_pyfunction!(exec, m)?)?;
+    m.add_function(wrap_pyfunction!(exec_ascii, m)?)?;
     m.add_function(wrap_pyfunction!(exec_all, m)?)?;
     m.add_function(wrap_pyfunction!(split, m)?)?;
     m.add_function(wrap_pyfunction!(match_strs, m)?)?;

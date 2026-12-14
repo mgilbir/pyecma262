@@ -571,9 +571,10 @@ class _Compiler:
                 pending.append(([node.body, *items[i + 1 :]], 0))
                 if node.min == 0:
                     pending.append((items, i + 1))
-            elif t is A.Assertion and node.kind in (A.Assertion.START, A.Assertion.END):  # type: ignore[attr-defined]
-                # Zero-width and position-only: whatever follows still has to
-                # supply the first character.
+            elif t is A.Assertion or t is A.Look:
+                # Zero-width (assertions, and lookarounds, whose body is
+                # matched elsewhere): whatever follows still has to supply the
+                # first character.
                 pending.append((items, i + 1))
             else:
                 return None

@@ -417,3 +417,31 @@ def test_escape_type_error() -> None:
 
 def test_unicode_version() -> None:
     assert R.UNICODE_VERSION == "18.0.0"
+
+
+def test_a_literal_prefix_rules_matches_out_before_matching() -> None:
+    # The Python matcher answers "no match" with str.find (RegExp._seek)
+    # when the prefix every match begins with is missing, or too late for
+    # the shortest match, and the native one skips with memmem. These are
+    # the answers themselves, on strings that take the general path (long,
+    # or not ASCII).
+    r = R.compile(r"ab\d")
+    g = R.compile(r"ab\d", "g")
+    alpha = "\N{GREEK SMALL LETTER ALPHA}"
+    for pad in ["x" * 20000, alpha * 20]:
+        n = len(pad)
+        found = r.exec(pad + "ab1")
+        assert found is not None
+        assert found.span() == (n, n + 3)
+        assert r.exec(pad + "ab") is None
+        assert r.exec(pad + "abx") is None
+        assert r.test(pad + "ab1z")
+        assert r.search(pad + "ab") == -1
+        g.last_index = 1
+        found = g.exec("ab1" + pad + "ab2")
+        assert found is not None
+        assert found[0] == "ab2"
+        assert g.last_index == n + 6
+        g.last_index = 4
+        assert g.exec("ab1" + pad + "ab") is None
+        assert g.last_index == 0
