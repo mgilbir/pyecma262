@@ -14,6 +14,7 @@ once with each (``PYECMA262_BACKEND``).
 
 from __future__ import annotations
 
+import itertools
 import os
 import random
 import sys
@@ -66,15 +67,25 @@ def run(case: Case, native: bool, steps: int | None = None, entries: int | None 
     """The rendered result of a case and the steps each budget it drew on
     had left (none when the budget ran out)."""
     op, pattern, flags, text, extra = case
-    budgets: list[_vm.Budget] = []
+    # Every operation draws its budget from RegExp._budget, except a single
+    # native exec, test or search, which computes it inline (RegExp._once):
+    # for those, record what the native call returned.
+    budgets: list[_vm.Budget | int] = []
     original = _regexp.RegExp._budget
+    original_exec = _regexp._native_exec
 
     def recording(self: _regexp.RegExp, text: _regexp._Text) -> _vm.Budget:
         b = original(self, text)
         budgets.append(b)
         return b
 
+    def recording_exec(*args: object) -> tuple[list[int] | None, int]:
+        regs, left = original_exec(*args)
+        budgets.append(left)
+        return regs, left
+
     _regexp.RegExp._budget = recording  # type: ignore[method-assign]
+    _regexp._native_exec = recording_exec
     try:
         if native:
             got = render(op, pattern, flags, text, extra, steps, entries)
@@ -83,7 +94,8 @@ def run(case: Case, native: bool, steps: int | None = None, entries: int | None 
                 got = render(op, pattern, flags, text, extra, steps, entries)
     finally:
         _regexp.RegExp._budget = original  # type: ignore[method-assign]
-    left = [] if got == "BUDGET" else [b.steps for b in budgets]
+        _regexp._native_exec = original_exec
+    left = [] if got == "BUDGET" else [b if isinstance(b, int) else b.steps for b in budgets]
     return got, left
 
 
@@ -270,3 +282,72 @@ def test_a_program_that_breaks_an_invariant_raises() -> None:
     prog = program([[C.LOOK_END], [C.MATCH]])
     with pytest.raises(RuntimeError, match="pyecma262 internal error"):
         _bridge.native.exec(prog, _bridge.native.Input(b"a", 1), 0, False, 1000, 1000, 0)
+
+
+def matches_until_budget(pattern: str, flags: str, text: str, steps: int) -> tuple[list[list[str | None]], bool]:
+    """The matches match_all yields before it stops, and whether it stopped
+    because the budget ran out."""
+    got: list[list[str | None]] = []
+    try:
+        for m in R.compile(pattern, flags, step_limit=steps).match_all(text):
+            got.append(list(m))
+    except R.StepLimitError:
+        return got, True
+    return got, False
+
+
+@pytest.mark.parametrize("steps", [50, 1000, 5000, 20000, 81920, 10**7])
+@pytest.mark.parametrize(
+    ("pattern", "flags", "text"),
+    [
+        ("a(b)?", "g", "ab" * 3000),
+        ("x*", "g", "xyxx" * 2000),
+        ("(?:a|b)+?c", "gy", "abc" * 3000),
+        ("\N{GRINNING FACE}|.", "gu", "x\N{GRINNING FACE}" * 3000),
+    ],
+)
+def test_match_all_yields_the_matches_before_the_budget_runs_out(
+    pattern: str, flags: str, text: str, steps: int
+) -> None:
+    # The native matcher finds matches in batches, ahead of the consumer; it
+    # must still yield every match found before the budget ran out, and only
+    # then raise, as the Python matcher (one match at a time) does.
+    native = matches_until_budget(pattern, flags, text, steps)
+    with python_matcher():
+        python = matches_until_budget(pattern, flags, text, steps)
+    assert native == python
+
+
+def test_match_all_stops_early_without_running_out() -> None:
+    # A consumer that stops before the budget would run out sees no error.
+    it = R.compile("a", "g", step_limit=200).match_all("a" * 10000)
+    assert [m[0] for m in itertools.islice(it, 20)] == ["a"] * 20
+
+
+NEAR_MISSES = [
+    # Patterns that begin with a literal (in a group, too: the program then
+    # starts with SAVEs), over inputs full of starts that almost match. The
+    # matchers skip to the next occurrence of the literal without charging a
+    # step, so if one of them skipped less than the other, as a matcher that
+    # found a shorter prefix would, the step counts would differ.
+    ("x", "java(script)?", "", "jav ja j " * 50 + "javascript"),
+    ("x", "(ab)(cd)?e", "", "abd ab a " * 50 + "abcde"),
+    ("x", "(?:ab)c", "", "abab" * 50 + "abc"),
+    ("a", "abc", "g", "ababcab" * 60),
+    (
+        "x",
+        "\N{GREEK SMALL LETTER ALPHA}\N{GREEK SMALL LETTER BETA}x",
+        "",
+        "\N{GREEK SMALL LETTER ALPHA}" * 300 + "\N{GREEK SMALL LETTER ALPHA}\N{GREEK SMALL LETTER BETA}x",
+    ),
+    ("x", "(\N{GRINNING FACE}a)b", "u", "\N{GRINNING FACE}" * 200 + "\N{GRINNING FACE}ab"),
+    ("r", "ab", "g", "aab" * 100 + "\N{GREEK SMALL LETTER ALPHA}", "[$&]"),
+    ("s", "ab", "", "aab" * 100 + "\N{GRINNING FACE}", "-1"),
+]
+
+
+@pytest.mark.parametrize("case", NEAR_MISSES, ids=[f"{c[0]}/{c[1]}/{c[2]}" for c in NEAR_MISSES])
+def test_literal_prefixes(case: tuple[str, ...]) -> None:
+    full: Case = (case[0], case[1], case[2], case[3], case[4] if len(case) > 4 else None)
+    assert R.compile(full[1], full[2])._program.prefix, "the case must exercise a literal prefix"
+    check([full], 1)

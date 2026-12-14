@@ -186,26 +186,47 @@ pure-Python matcher, which is correct but 10 to 50 times slower.
 environment variable `PYECMA262_BACKEND` can force either (`native` makes the
 import fail when the native matcher is missing).
 
-Time per operation, in milliseconds (AMD Ryzen 9 6900HX, Python 3.12, Node 26;
-`re` cannot run `\p{L}`, so it ran `[^\W\d_]`):
+Time per operation, in milliseconds, best of 20 (AMD Ryzen 9 6900HX, Python
+3.12, Node 26, [regress](https://crates.io/crates/regress) 0.12, the Rust
+ECMAScript engine, called from Rust; `re` cannot run `\p{L}`, so it ran
+`[^\W\d_]`). pyecma262 is timed on a new string object each call, so its
+times include preparing the string:
 
-| Operation                                    | pyecma262 | pure Python |   `re` |  Node |
-| -------------------------------------------- | --------: | ----------: | -----: | ----: |
-| literal search, 1 MB, no match               |      0.44 |         4.7 |   0.22 |  0.01 |
-| `\d+`, all matches, 100 KB                   |      0.50 |         8.4 |   1.00 |  0.17 |
-| `\b\w+\b`, all matches, 100 KB               |      3.81 |        59.6 |   2.80 |  0.49 |
-| `[\w.+-]+@[\w-]+\.[\w.]+`, all, 100 KB        |      1.33 |        60.1 |   2.03 |  0.46 |
-| `the` with `i`, all matches, 100 KB          |      0.51 |         8.3 |   0.63 |  0.12 |
-| `fox\|dog\|cat\|bird\|fish`, all, 100 KB       |      1.13 |        17.8 |   0.80 |  0.24 |
-| `\p{L}+` with `u`, all matches, 100 KB       |      2.73 |        32.2 |   2.32 |  0.43 |
-| `^.*$` with `m`, all matches, 100 KB         |      0.37 |         8.9 |   0.21 |  0.17 |
-| compile 30 small patterns                    |      1.87 |         1.5 |   0.21 |       |
+| Operation                               | pyecma262 | regress | pure Python |  `re` |  Node |
+| --------------------------------------- | --------: | ------: | ----------: | ----: | ----: |
+| literal search, 1 MB, no match          |      0.05 |   0.014 |        0.37 |  0.21 |  0.01 |
+| `\d+`, all matches, 100 KB              |      0.32 |    0.15 |         9.0 |  1.01 |  0.17 |
+| `\b\w+\b`, all matches, 100 KB          |      1.87 |    0.77 |        61.7 |  2.54 |  0.49 |
+| `[\w.+-]+@[\w-]+\.[\w.]+`, all, 100 KB   |      1.21 |    0.90 |        63.4 |  2.09 |  0.46 |
+| `the` with `i`, all matches, 100 KB     |      0.27 |    0.11 |         9.1 |  0.67 |  0.12 |
+| `fox\|dog\|cat\|bird\|fish`, all, 100 KB  |      0.82 |    0.32 |        19.2 |  0.86 |  0.24 |
+| `\p{L}+` with `u`, all matches, 100 KB  |      1.42 |    1.29 |        34.9 |  2.36 |  0.43 |
+| `^.*$` with `m`, all matches, 100 KB    |      0.26 |    0.14 |         9.2 |  0.20 |  0.17 |
+| compile 30 small patterns               |      1.91 |    0.04 |         1.5 |  0.21 |       |
+
+Over the same 100 KB of text, against the `re` equivalent:
+
+| Operation                                 | pyecma262 |  `re` |
+| ----------------------------------------- | --------: | ----: |
+| `replace` with `g` and `<$&>`, 21,750 words |    2.02 |  5.07 |
+| `replace` with `g` and `$2$1`             |      1.95 |  4.62 |
+| `replace` with `g` and a function         |      13.0 |  4.95 |
+| `match_all`, 21,750 matches               |       8.0 |   5.1 |
+| `split` on `\s+`                          |      3.45 |   2.3 |
+| 10,000 `exec` on a short string           |      6.67 |  1.04 |
+
+A replacement function, `match_all` and single matches pay for a Python
+object per match or per call; `match`, `split` and template `replace` build
+their results natively. Searches for a pattern that starts with a literal
+skip ahead with `memchr`'s SIMD routines (`str.find` in the pure-Python
+matcher).
 
 On catastrophic patterns the failure memo (see Safety) keeps pyecma262 linear
 where backtracking engines are exponential: `(a+)+b` against 24 `a`s and a `!`
-takes 1,060 ms in `re` and 145 ms in Node, and 0.3 ms here; against 100,000
-`a`s it takes 21 ms. The native matcher releases the GIL on inputs of 16,384
-characters or more.
+takes 1,060 ms in `re`, 610 ms in regress and 145 ms in Node, and 0.3 ms here;
+against 28 `a`s regress takes 10 seconds, and against 100,000 pyecma262 takes
+21 ms. The native matcher releases the GIL on inputs of 16,384 characters or
+more.
 
 ## Errors
 

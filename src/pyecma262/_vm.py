@@ -134,11 +134,46 @@ def _find_first(kind: int, data: Any, inp: list[int], start: int, n: int) -> int
     return start
 
 
-def execute(prog: C.Program, inp: list[int], start: int, sticky: bool, budget: Budget) -> list[int] | None:
+def _find_prefix(prefix: tuple[int, ...], inp: list[int], start: int, n: int) -> int:
+    """The first index at or after ``start`` where ``prefix`` occurs, or ``n``."""
+    c0 = prefix[0]
+    k = len(prefix)
+    want = list(prefix)
+    while True:
+        try:
+            i = inp.index(c0, start)
+        except ValueError:
+            return n
+        if k == 1 or inp[i : i + k] == want:
+            return i
+        start = i + 1
+
+
+def find_start(prog: C.Program, inp: list[int], start: int, n: int, hay: str | None) -> int:
+    """The first index at or after ``start`` where a match could begin, by the
+    program's literal prefix or first character set, or ``n`` if there is none
+    (or ``start`` when the program has neither). ``hay``, when given, is a
+    string whose characters are those of ``inp``. Finding it costs no steps."""
+    if prog.prefix:
+        if hay is not None:
+            i = hay.find(prog.prefix_str, start)
+            return n if i < 0 else i
+        return _find_prefix(prog.prefix, inp, start, n)
+    first = prog.first
+    if first is None:
+        return start
+    return _find_first(first[0], first[1], inp, start, n)
+
+
+def execute(
+    prog: C.Program, inp: list[int], start: int, sticky: bool, budget: Budget, hay: str | None = None
+) -> list[int] | None:
     """Finds the first match at or after ``start`` (exactly at it if ``sticky``).
 
     Returns the capture registers, ``[start0, end0, start1, end1, ...]`` with -1
     for groups that did not participate, or None if there is no match.
+    ``hay`` is optional: a string whose characters are those of ``inp``, which
+    makes finding where a match could begin faster.
     """
     ops = prog.ops
     A1 = prog.a1
@@ -149,7 +184,7 @@ def execute(prog: C.Program, inp: list[int], start: int, sticky: bool, budget: B
     n = len(inp)
     nregs = prog.nregs
     ncap = 2 * (prog.group_count + 1)
-    first = prog.first
+    seek = bool(prog.prefix) or prog.first is not None
     memo_allowed = not prog.has_backrefs
     memo: set[object] = set()
     max_entries = budget.max_entries
@@ -167,8 +202,8 @@ def execute(prog: C.Program, inp: list[int], start: int, sticky: bool, budget: B
     last_start = n - prog.min_length
     if start > last_start:
         return None
-    if first is not None and not sticky:
-        start = _find_first(first[0], first[1], inp, start, n)
+    if seek and not sticky:
+        start = find_start(prog, inp, start, n, hay)
         if start > last_start:
             return None
     pc = 0
@@ -552,8 +587,8 @@ def execute(prog: C.Program, inp: list[int], start: int, sticky: bool, budget: B
                     raise budget.exceeded()
                 return None
             start += 1
-            if first is not None:
-                start = _find_first(first[0], first[1], inp, start, n)
+            if seek:
+                start = find_start(prog, inp, start, n, hay)
                 if start > last_start:
                     budget.steps -= used + (_TICK - tick)
                     if budget.steps < 0:

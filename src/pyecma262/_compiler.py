@@ -90,6 +90,8 @@ class Program:
         "min_length",
         "nregs",
         "ops",
+        "prefix",
+        "prefix_str",
     )
 
     def __init__(self) -> None:
@@ -107,6 +109,10 @@ class Program:
         self.memo_info: list[tuple[tuple[int, int, bool, int], ...] | None] = []
         # A matcher every match must begin with, or None.
         self.first: tuple[int, Any] | None = None
+        # Characters every match must begin with, in order (possibly none),
+        # and the same as a string, for str.find.
+        self.prefix: tuple[int, ...] = ()
+        self.prefix_str = ""
         # No match is shorter than this many characters (in the matcher's
         # index space), so no match starts within that distance of the end.
         self.min_length = 0
@@ -188,6 +194,21 @@ def _nullable_and_captures(root: A.Node) -> tuple[dict[int, bool], dict[int, boo
             nullable[id(node)] = True
         captures[id(node)] = t is A.Group or any(captures[id(k)] for k in kids)
     return nullable, captures
+
+
+def _literal_prefix(prog: Program) -> tuple[int, ...]:
+    """The characters every match begins with: the CHAR instructions that
+    start the program, past any SAVEs. Every match attempt runs them first
+    and in order, with no choice point before them."""
+    ops = prog.ops
+    pc = 0
+    while ops[pc] == SAVE:
+        pc += 1
+    out = []
+    while ops[pc] == CHAR:
+        out.append(prog.a1[pc])
+        pc += 1
+    return tuple(out)
 
 
 def _min_length(root: A.Node) -> int:
@@ -300,6 +321,9 @@ class _Compiler:
         prog.nregs = self.nregs
         prog.first = self.first_matcher()
         prog.min_length = _min_length(self.pattern.body)
+        prog.prefix = _literal_prefix(prog)
+        prog.prefix_str = "".join(map(chr, prog.prefix))
+        assert len(prog.prefix) <= prog.min_length
         return prog
 
     def node(self, node: A.Node, backward: bool, work: list[tuple[A.Node, bool] | Callable[[], None]]) -> None:

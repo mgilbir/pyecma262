@@ -33,6 +33,7 @@ def exec_all(
     subject: Input,
     start: int,
     sticky: bool,
+    max_matches: int,
     steps: int,
     max_entries: int,
     memo_after: int,
@@ -45,3 +46,28 @@ def split(
     max_entries: int,
     memo_after: int,
 ) -> tuple[list[int], list[int], int]: ...
+def match_strs(
+    prog: Program,
+    subject: Input,
+    sticky: bool,
+    steps: int,
+    max_entries: int,
+    memo_after: int,
+) -> tuple[list[str] | None, int]: ...
+def replace_strs(
+    prog: Program,
+    subject: Input,
+    tokens: list[tuple[int, list[int]]],
+    sticky: bool,
+    steps: int,
+    max_entries: int,
+    memo_after: int,
+) -> tuple[str | None, int]: ...
+def split_strs(
+    prog: Program,
+    subject: Input,
+    limit: int,
+    steps: int,
+    max_entries: int,
+    memo_after: int,
+) -> tuple[list[str | None] | None, int]: ...

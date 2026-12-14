@@ -12,9 +12,10 @@
 
 #![forbid(unsafe_code)]
 
+use memchr::memmem;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyList, PyString};
 use std::collections::{HashMap, HashSet};
 
 const TICK: i64 = 4096;
@@ -220,7 +221,52 @@ struct Program {
     nregs: usize,
     ncap: usize,
     has_backrefs: bool,
+    /// The characters every match begins with (see `literal_prefix`).
+    prefix: Vec<u32>,
+    /// The prefix as a byte searcher, for byte input; None when a prefix
+    /// character is not a byte (no byte input can then contain it). Boxed:
+    /// a Finder needs 32-byte alignment (it holds AVX2 vectors), and a
+    /// pyclass lives in memory Python allocated, aligned to 16 only.
+    prefix_finder: Option<Box<memmem::Finder<'static>>>,
+    /// The bytes the first matcher accepts, when there are at most three:
+    /// byte input is then searched with memchr.
+    first_bytes: Option<Vec<u8>>,
 }
+
+/// The characters every match begins with: the CHAR instructions that start
+/// the program, past any SAVEs (as `_compiler._literal_prefix` finds them).
+fn literal_prefix(ops: &[Op]) -> Vec<u32> {
+    ops.iter()
+        .skip_while(|op| matches!(op, Op::Save(_)))
+        .map_while(|op| match op {
+            Op::Char(c) => Some(*c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The bytes a matcher accepts, if there are at most three.
+fn few_bytes(m: &Matcher) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for &(lo, hi) in &m.ranges {
+        if lo > 0xFF {
+            break;
+        }
+        for c in lo..=hi.min(0xFF) {
+            if out.len() == 3 {
+                return None;
+            }
+            out.push(u8::try_from(c).ok()?);
+        }
+    }
+    Some(out)
+}
+
+// Python allocates a pyclass's memory and aligns it to 16 bytes only; a
+// field that needs more (a SIMD vector, say) must be boxed, or reading it
+// can fault.
+const _: () = assert!(std::mem::align_of::<Program>() <= 16);
+const _: () = assert!(std::mem::align_of::<Input>() <= 16);
 
 fn bad(what: &str) -> PyErr {
     PyValueError::new_err(format!("invalid native program: {what}"))
@@ -412,9 +458,17 @@ impl Program {
                 }
             }
         }
+        let matchers: Vec<Matcher> = matchers.into_iter().map(Matcher::new).collect::<PyResult<_>>()?;
+        let prefix = literal_prefix(&out);
+        let prefix_finder = prefix
+            .iter()
+            .map(|&c| u8::try_from(c).ok())
+            .collect::<Option<Vec<u8>>>()
+            .map(|b| Box::new(memmem::Finder::new(&b).into_owned()));
+        let first_bytes = first.and_then(|f| few_bytes(&matchers[f]));
         Ok(Program {
             ops: out,
-            matchers: matchers.into_iter().map(Matcher::new).collect::<PyResult<_>>()?,
+            matchers,
             tables: tables.into_iter().map(|t| t.into_iter().collect()).collect(),
             tries: tries.into_iter().map(Trie::new).collect(),
             memo_info,
@@ -423,6 +477,9 @@ impl Program {
             nregs,
             ncap,
             has_backrefs,
+            prefix,
+            prefix_finder,
+            first_bytes,
         })
     }
 }
@@ -478,11 +535,18 @@ impl Input {
 
 trait Ch: Copy + Send + Sync {
     fn cp(self) -> u32;
+    /// The input as bytes, when it is byte input (for memchr).
+    fn bytes(_inp: &[Self]) -> Option<&[u8]> {
+        None
+    }
 }
 impl Ch for u8 {
     #[inline(always)]
     fn cp(self) -> u32 {
         self as u32
+    }
+    fn bytes(inp: &[Self]) -> Option<&[u8]> {
+        Some(inp)
     }
 }
 impl Ch for u16 {
@@ -627,6 +691,45 @@ fn find_first<T: Ch>(m: &Matcher, inp: &[T], start: i64) -> i64 {
     }
 }
 
+/// The first index at or after `start` where a match could begin, by the
+/// literal prefix or the first matcher, or the input length if there is
+/// none; `start` itself when the program has neither. Costs no steps, as in
+/// `_vm.find_start`.
+fn find_start<T: Ch>(prog: &Program, inp: &[T], start: i64) -> i64 {
+    let n = inp.len();
+    let s = start as usize;
+    let found = |r: Option<usize>| r.map_or(n as i64, |i| (s + i) as i64);
+    if !prog.prefix.is_empty() {
+        if let Some(b) = T::bytes(inp) {
+            return found(prog.prefix_finder.as_ref().and_then(|f| f.find(&b[s..])));
+        }
+        let (c0, k) = (prog.prefix[0], prog.prefix.len());
+        let mut from = s;
+        loop {
+            let Some(i) = inp[from..].iter().position(|c| c.cp() == c0) else {
+                return n as i64;
+            };
+            let i = from + i;
+            if i + k <= n && inp[i..i + k].iter().zip(&prog.prefix).all(|(a, &b)| a.cp() == b) {
+                return i as i64;
+            }
+            from = i + 1;
+        }
+    }
+    let Some(f) = prog.first else { return start };
+    if let (Some(b), Some(fb)) = (T::bytes(inp), &prog.first_bytes) {
+        let h = &b[s..];
+        return found(match fb[..] {
+            [] => None,
+            [a] => memchr::memchr(a, h),
+            [a, b] => memchr::memchr2(a, b, h),
+            [a, b, c] => memchr::memchr3(a, b, c, h),
+            _ => unreachable!("few_bytes returns at most three"),
+        });
+    }
+    find_first(&prog.matchers[f], inp, start)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn star_memo_scan<T: Ch>(
     memo: &mut Memo,
@@ -696,8 +799,9 @@ fn execute<T: Ch>(prog: &Program, inp: &[T], mut start: i64, sticky: bool, lim: 
     if start > last_start {
         return Ok(None);
     }
-    if let (Some(f), false) = (prog.first, sticky) {
-        start = find_first(&prog.matchers[f], inp, start);
+    let seek = !prog.prefix.is_empty() || prog.first.is_some();
+    if seek && !sticky {
+        start = find_start(prog, inp, start);
         if start > last_start {
             return Ok(None);
         }
@@ -1269,8 +1373,8 @@ fn execute<T: Ch>(prog: &Program, inp: &[T], mut start: i64, sticky: bool, lim: 
                 return Ok(None);
             }
             start += 1;
-            if let Some(f) = prog.first {
-                start = find_first(&prog.matchers[f], inp, start);
+            if seek {
+                start = find_start(prog, inp, start);
                 if start > last_start {
                     charge_and_check!();
                     return Ok(None);
@@ -1322,6 +1426,108 @@ fn run_detached<R: Send>(py: Python<'_>, n: usize, f: impl FnOnce() -> R + Send)
     }
 }
 
+/// The matches of a global search from `start` (as String.prototype.match
+/// and replace with `g` find them), at most `max` of them: their registers
+/// one after another, and why the search stopped early, if it did.
+fn search_all<T: Ch>(
+    prog: &Program,
+    inp: &[T],
+    start: i64,
+    sticky: bool,
+    lim: &mut Limits,
+    max: usize,
+) -> (Vec<i64>, Option<Stop>) {
+    let n = inp.len() as i64;
+    let mut out = Vec::new();
+    let mut last = start;
+    let mut found = 0;
+    while found < max && last <= n {
+        match execute(prog, inp, last, sticky, lim) {
+            Err(stop) => return (out, Some(stop)),
+            Ok(None) => break,
+            Ok(Some(regs)) => {
+                last = if regs[0] == regs[1] { regs[1] + 1 } else { regs[1] };
+                out.extend_from_slice(&regs);
+                found += 1;
+            }
+        }
+    }
+    (out, None)
+}
+
+/// The matching half of RegExp.prototype[Symbol.split] over a non-empty
+/// input: the position and registers of every match that splits, stopping
+/// once `limit` pieces are certain.
+fn split_points<T: Ch>(prog: &Program, inp: &[T], limit: i64, lim: &mut Limits) -> Result<(Vec<i64>, Vec<i64>), Stop> {
+    let size = inp.len() as i64;
+    let per_match = (prog.ncap / 2) as i64;
+    let mut qs = Vec::new();
+    let mut regs_out = Vec::new();
+    let (mut p, mut q) = (0i64, 0i64);
+    let mut pieces = 0i64;
+    while q < size {
+        let Some(regs) = execute(prog, inp, q, true, lim)? else {
+            q += 1;
+            continue;
+        };
+        let e = regs[1].min(size);
+        if e == p {
+            q += 1;
+            continue;
+        }
+        qs.push(q);
+        regs_out.extend_from_slice(&regs);
+        pieces += per_match;
+        if pieces >= limit {
+            break;
+        }
+        p = e;
+        q = p;
+    }
+    Ok((qs, regs_out))
+}
+
+/// Steps left for Python: the count, or -1 when the budget ran out.
+fn left(lim: &Limits, stop: Option<Stop>) -> PyResult<i64> {
+    match stop {
+        None => Ok(lim.steps),
+        Some(Stop::Budget) => Ok(-1),
+        Some(Stop::Broken(what)) => Err(broken(what)),
+    }
+}
+
+/// A Python string of code points (lone surrogates included).
+fn code_points_to_str<'py>(py: Python<'py>, cps: &[u32]) -> PyResult<Bound<'py, PyString>> {
+    if let Some(s) = cps.iter().map(|&c| char::from_u32(c)).collect::<Option<String>>() {
+        return Ok(PyString::new(py, &s));
+    }
+    let bytes: Vec<u8> = cps.iter().flat_map(|c| c.to_le_bytes()).collect();
+    PyString::from_encoded_object(&PyBytes::new(py, &bytes), Some(c"utf-32-le"), Some(c"surrogatepass"))
+}
+
+/// A Python string of input characters, which must be the string's own
+/// characters (input built from a string whose index spaces coincide).
+fn chars_to_str<'py, T: Ch>(py: Python<'py>, chars: &[T]) -> PyResult<Bound<'py, PyString>> {
+    if let Some(b) = T::bytes(chars) {
+        if b.is_ascii() {
+            if let Ok(s) = std::str::from_utf8(b) {
+                return Ok(PyString::new(py, s));
+            }
+        }
+    }
+    let cps: Vec<u32> = chars.iter().map(|c| c.cp()).collect();
+    code_points_to_str(py, &cps)
+}
+
+/// `inp[a..b]`, or the internal error a malformed program's registers
+/// (a capture that ends before it starts, say) call for.
+fn slice<T: Ch>(inp: &[T], a: i64, b: i64) -> PyResult<&[T]> {
+    match (usize::try_from(a), usize::try_from(b)) {
+        (Ok(a), Ok(b)) if a <= b && b <= inp.len() => Ok(&inp[a..b]),
+        _ => Err(broken("registers out of order")),
+    }
+}
+
 /// One match from `start`: `(registers or None, steps left)`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -1353,14 +1559,14 @@ fn exec(
         );
         match out {
             Ok(r) => Ok((r, lim.steps)),
-            Err(Stop::Budget) => Ok((None, -1)),
-            Err(Stop::Broken(what)) => Err(broken(what)),
+            Err(stop) => Ok((None, left(&lim, Some(stop))?)),
         }
     })
 }
 
-/// Every match of a global search from `start` (as String.prototype.match
-/// and replace with `g` find them): `(flat registers, steps left)`.
+/// Up to `max_matches` matches of a global search from `start`: `(flat registers,
+/// steps left)`. When the budget runs out the matches found before it are
+/// still returned, with -1 steps left.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn exec_all(
@@ -1369,45 +1575,169 @@ fn exec_all(
     subject: &Bound<'_, Input>,
     start: i64,
     sticky: bool,
+    max_matches: usize,
     steps: i64,
     max_entries: i64,
     memo_after: i64,
 ) -> PyResult<(Vec<i64>, i64)> {
     let prog = prog.get();
     let input = subject.get();
-    let n = input.__len__() as i64;
-    run_detached(py, n as usize, || {
+    run_detached(py, input.__len__(), || {
         let mut lim = Limits {
             steps,
             max_entries,
             memo_after,
         };
-        let mut out = Vec::new();
-        let mut last = start;
-        loop {
-            if last > n {
-                return Ok((out, lim.steps));
-            }
-            let r = dispatch(
-                input,
-                |e| on_chars!(e, inp => execute(prog, inp, last, sticky, &mut lim)),
-            );
-            match r {
-                Err(Stop::Budget) => return Ok((Vec::new(), -1)),
-                Err(Stop::Broken(what)) => return Err(broken(what)),
-                Ok(None) => return Ok((out, lim.steps)),
-                Ok(Some(regs)) => {
-                    last = if regs[0] == regs[1] { regs[1] + 1 } else { regs[1] };
-                    out.extend_from_slice(&regs);
-                }
-            }
-        }
+        let (flat, stop) = dispatch(
+            input,
+            |e| on_chars!(e, inp => search_all(prog, inp, start, sticky, &mut lim, max_matches)),
+        );
+        Ok((flat, left(&lim, stop)?))
     })
 }
 
+/// String.prototype.match with `g`: the matched strings (None when the
+/// budget ran out) and the steps left. The input must be one whose
+/// characters are the string's own.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn match_strs<'py>(
+    py: Python<'py>,
+    prog: &Bound<'_, Program>,
+    subject: &Bound<'_, Input>,
+    sticky: bool,
+    steps: i64,
+    max_entries: i64,
+    memo_after: i64,
+) -> PyResult<(Option<Bound<'py, PyList>>, i64)> {
+    let prog = prog.get();
+    let input = subject.get();
+    let mut lim = Limits {
+        steps,
+        max_entries,
+        memo_after,
+    };
+    let (flat, stop) = run_detached(py, input.__len__(), || {
+        dispatch(
+            input,
+            |e| on_chars!(e, inp => search_all(prog, inp, 0, sticky, &mut lim, usize::MAX)),
+        )
+    });
+    let steps_left = left(&lim, stop)?;
+    if steps_left < 0 {
+        return Ok((None, -1));
+    }
+    let k = prog.ncap;
+    let list = dispatch(input, |e| {
+        on_chars!(e, inp => {
+            let strs = flat.chunks_exact(k).map(|r| chars_to_str(py, slice(inp, r[0], r[1])?));
+            strs.collect::<PyResult<Vec<_>>>()
+        })
+    })?;
+    Ok((Some(PyList::new(py, list)?), steps_left))
+}
+
+/// One part of a replacement template (see `_regexp._parse_template`).
+enum Part {
+    Text(Vec<u32>),
+    Group(usize),
+    Named(Vec<usize>),
+    Prefix,
+    Suffix,
+}
+
+fn parts(tokens: Vec<(i64, Vec<u32>)>, ngroups: usize) -> PyResult<Vec<Part>> {
+    let group = |g: i64| match usize::try_from(g) {
+        Ok(g) if g <= ngroups => Ok(g),
+        _ => Err(PyValueError::new_err("template group out of range")),
+    };
+    tokens
+        .into_iter()
+        .map(|(code, data)| match code {
+            -1 => Ok(Part::Prefix),
+            -2 => Ok(Part::Suffix),
+            -3 => Ok(Part::Text(data)),
+            -4 => Ok(Part::Named(
+                data.into_iter().map(|g| group(g.into())).collect::<PyResult<_>>()?,
+            )),
+            g => Ok(Part::Group(group(g)?)),
+        })
+        .collect()
+}
+
+/// RegExp.prototype[Symbol.replace] with `g` and a template: the new string
+/// (None when nothing matched or the budget ran out) and the steps left. The
+/// input must be one whose characters are the string's own.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn replace_strs<'py>(
+    py: Python<'py>,
+    prog: &Bound<'_, Program>,
+    subject: &Bound<'_, Input>,
+    tokens: Vec<(i64, Vec<u32>)>,
+    sticky: bool,
+    steps: i64,
+    max_entries: i64,
+    memo_after: i64,
+) -> PyResult<(Option<Bound<'py, PyString>>, i64)> {
+    let prog = prog.get();
+    let input = subject.get();
+    let parts = parts(tokens, prog.ncap / 2 - 1)?;
+    let mut lim = Limits {
+        steps,
+        max_entries,
+        memo_after,
+    };
+    let (flat, stop) = run_detached(py, input.__len__(), || {
+        dispatch(
+            input,
+            |e| on_chars!(e, inp => search_all(prog, inp, 0, sticky, &mut lim, usize::MAX)),
+        )
+    });
+    let steps_left = left(&lim, stop)?;
+    if steps_left < 0 || flat.is_empty() {
+        return Ok((None, steps_left));
+    }
+    let k = prog.ncap;
+    let out = dispatch(input, |e| {
+        on_chars!(e, inp => {
+            let n = inp.len() as i64;
+            let mut out: Vec<u32> = Vec::with_capacity(inp.len());
+            let push = |a: i64, b: i64, out: &mut Vec<u32>| -> PyResult<()> {
+                out.extend(slice(inp, a, b)?.iter().map(|c| c.cp()));
+                Ok(())
+            };
+            let mut nxt = 0;
+            for r in flat.chunks_exact(k) {
+                push(nxt, r[0], &mut out)?;
+                for part in &parts {
+                    match part {
+                        Part::Text(t) => out.extend_from_slice(t),
+                        Part::Group(g) => {
+                            if r[2 * g] >= 0 {
+                                push(r[2 * g], r[2 * g + 1], &mut out)?;
+                            }
+                        }
+                        Part::Named(gs) => {
+                            if let Some(&g) = gs.iter().rev().find(|&&g| r[2 * g] >= 0) {
+                                push(r[2 * g], r[2 * g + 1], &mut out)?;
+                            }
+                        }
+                        Part::Prefix => push(0, r[0], &mut out)?,
+                        Part::Suffix => push(r[1], n, &mut out)?,
+                    }
+                }
+                nxt = r[1];
+            }
+            push(nxt, n, &mut out)?;
+            Ok::<_, PyErr>(out)
+        })
+    })?;
+    Ok((Some(code_points_to_str(py, &out)?), steps_left))
+}
+
 /// The matching half of RegExp.prototype[Symbol.split] over a non-empty
-/// input: the position and registers of every match that splits, stopping
-/// once `limit` pieces are certain. `(positions, flat registers, steps left)`.
+/// input: `(positions, flat registers, steps left)` (see `split_points`).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn split(
@@ -1421,45 +1751,74 @@ fn split(
 ) -> PyResult<(Vec<i64>, Vec<i64>, i64)> {
     let prog = prog.get();
     let input = subject.get();
-    let size = input.__len__() as i64;
-    let per_match = 1 + (prog.ncap / 2 - 1) as i64;
-    run_detached(py, size as usize, || {
+    run_detached(py, input.__len__(), || {
         let mut lim = Limits {
             steps,
             max_entries,
             memo_after,
         };
-        let mut qs = Vec::new();
-        let mut regs_out = Vec::new();
-        let (mut p, mut q) = (0i64, 0i64);
-        let mut pieces = 0i64;
-        while q < size {
-            let r = dispatch(input, |e| on_chars!(e, inp => execute(prog, inp, q, true, &mut lim)));
-            let regs = match r {
-                Err(Stop::Budget) => return Ok((Vec::new(), Vec::new(), -1)),
-                Err(Stop::Broken(what)) => return Err(broken(what)),
-                Ok(None) => {
-                    q += 1;
-                    continue;
-                }
-                Ok(Some(regs)) => regs,
-            };
-            let e = regs[1].min(size);
-            if e == p {
-                q += 1;
-                continue;
-            }
-            qs.push(q);
-            regs_out.extend_from_slice(&regs);
-            pieces += per_match;
-            if pieces >= limit {
-                break;
-            }
-            p = e;
-            q = p;
+        match dispatch(input, |e| on_chars!(e, inp => split_points(prog, inp, limit, &mut lim))) {
+            Ok((qs, flat)) => Ok((qs, flat, lim.steps)),
+            Err(stop) => Ok((Vec::new(), Vec::new(), left(&lim, Some(stop))?)),
         }
-        Ok((qs, regs_out, lim.steps))
     })
+}
+
+/// RegExp.prototype[Symbol.split] over a non-empty input, whole: the pieces
+/// (None for captures that did not participate; the list is None when the
+/// budget ran out) and the steps left. The input must be one whose
+/// characters are the string's own.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn split_strs<'py>(
+    py: Python<'py>,
+    prog: &Bound<'_, Program>,
+    subject: &Bound<'_, Input>,
+    limit: i64,
+    steps: i64,
+    max_entries: i64,
+    memo_after: i64,
+) -> PyResult<(Option<Bound<'py, PyList>>, i64)> {
+    let prog = prog.get();
+    let input = subject.get();
+    let mut lim = Limits {
+        steps,
+        max_entries,
+        memo_after,
+    };
+    let found = run_detached(py, input.__len__(), || {
+        dispatch(input, |e| on_chars!(e, inp => split_points(prog, inp, limit, &mut lim)))
+    });
+    let (qs, flat) = match found {
+        Ok(x) => x,
+        Err(stop) => return Ok((None, left(&lim, Some(stop))?)),
+    };
+    let k = prog.ncap;
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let pieces = dispatch(input, |e| {
+        on_chars!(e, inp => {
+            let size = inp.len() as i64;
+            let mut out: Vec<Option<Bound<'py, PyString>>> = Vec::new();
+            let mut p = 0;
+            for (q, r) in qs.iter().zip(flat.chunks_exact(k)) {
+                out.push(Some(chars_to_str(py, slice(inp, p, *q)?)?));
+                p = r[1].min(size);
+                for g in 1..k / 2 {
+                    let s = r[2 * g];
+                    out.push(if s < 0 { None } else { Some(chars_to_str(py, slice(inp, s, r[2 * g + 1])?)?) });
+                }
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            if out.len() < limit {
+                out.push(Some(chars_to_str(py, slice(inp, p, size)?)?));
+            }
+            out.truncate(limit);
+            Ok::<_, PyErr>(out)
+        })
+    })?;
+    Ok((Some(PyList::new(py, pieces)?), lim.steps))
 }
 
 #[pymodule(gil_used = false)]
@@ -1469,5 +1828,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec, m)?)?;
     m.add_function(wrap_pyfunction!(exec_all, m)?)?;
     m.add_function(wrap_pyfunction!(split, m)?)?;
+    m.add_function(wrap_pyfunction!(match_strs, m)?)?;
+    m.add_function(wrap_pyfunction!(replace_strs, m)?)?;
+    m.add_function(wrap_pyfunction!(split_strs, m)?)?;
     Ok(())
 }

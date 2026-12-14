@@ -131,10 +131,20 @@ The string crosses once per `_Text` as bytes of a fixed width: its ASCII bytes,
 its UTF-16 code units when it has no astral characters (without `u`/`v`), its
 code points when it has no surrogates (with them), and otherwise the mapped
 characters as 32-bit values. Rust copies them into its own array, so nothing
-depends on CPython's string layout. `exec_all` (for `match` and `replace` with
-`g`) and `split` run their whole loop in one call; `exec`, `test`, `search`
-and `match_all` make one call per match. Calls on inputs of 16,384 characters
-or more release the GIL.
+depends on CPython's string layout. Calls on inputs of 16,384 characters or
+more release the GIL.
+
+Crossing back costs more than crossing in, so the native matcher does as much
+as it can per call. When the matcher's characters are the string's own (every
+form but the mapped one), `match` with `g`, `split` and `replace` with `g`
+and a template build their result, strings included, in Rust: the template is
+parsed once, in Python, into literal text and group references. `match_all`
+fetches matches in batches that grow from 16 to 4,096, so a consumer that
+stops early pays little; when the budget runs out inside a batch, the matches
+found before that point are yielded first and the error comes after them, as
+it would one match at a time. A replacement function, and strings in the
+mapped form, go through Python. A single `exec`, `test` or `search` is one
+native call with the budget computed inline.
 
 Programs are validated when they are built (every jump, register, matcher,
 table and trie index in range, repetition bounds, a `MATCH` at the end,
@@ -144,6 +154,28 @@ jump into the middle of a lookaround, the matcher reports as an internal
 fuzzer that feeds random programs to the matcher has found no panics. The
 crate forbids `unsafe` code, so every index is bounds-checked. The stacks
 are heap vectors bounded by the entry budget.
+
+Its one dependency besides PyO3 is `memchr` (see "Finding where a match can
+start"). A `memmem::Finder` holds AVX2 vectors and needs 32-byte alignment,
+while a pyclass lives in memory Python allocated and aligned to 16 bytes; read
+in place, it faulted. It is therefore boxed, and compile-time assertions keep
+every pyclass at an alignment of 16 or less.
+
+## Finding where a match can start
+
+The compiler records two things every match must begin with: the characters
+of the `CHAR` instructions that open the program (past any `SAVE`s), and a set
+containing every possible first character. Outside sticky mode both matchers
+skip ahead to the next position where the prefix occurs, or failing a prefix,
+where the first character can match, before trying a start. Skipping costs no
+steps, and since both skip to the same places, step counts stay identical.
+
+The Python matcher searches with `str.find` on the original string whenever the
+index spaces coincide, and, when the prefix does not occur at all, answers
+"no match" before building its character list. The native matcher uses
+`memchr`'s SIMD searches on byte input (`memmem` for a prefix, `memchr`,
+`memchr2` or `memchr3` for a first set of up to three characters), and a
+plain scan on wider input.
 
 ## Case-insensitive matching
 

@@ -3,7 +3,7 @@
 The priorities are, in order: correctness, security, performance. A change
 that makes the engine faster at the cost of a wrong answer, or of an unbounded
 match, is not an improvement. The library has no runtime dependencies and
-should keep it that way; the native matcher depends on PyO3 alone.
+should keep it that way; the native matcher depends on PyO3 and `memchr` only.
 
 ## Development setup
 
@@ -49,7 +49,10 @@ native matcher is not installed.
 `Program` takes. The Rust side validates every index on construction, so a
 malformed program is a `ValueError`, and reports a broken invariant it meets
 while matching as a `RuntimeError` instead of panicking. The crate forbids
-`unsafe` code. After changing the Rust matcher, run
+`unsafe` code, but its dependencies do not: a type that needs more than
+16-byte alignment must be boxed before it goes into a pyclass, because Python
+allocates pyclass memory (see docs/architecture.md); compile-time assertions
+enforce it. After changing the Rust matcher, run
 
 ```
 uv run python tools/native/fuzz_programs.py --seed <n> --programs 200000

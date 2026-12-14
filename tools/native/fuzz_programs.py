@@ -17,6 +17,10 @@ from typing import Any
 
 from pyecma262 import _bridge
 
+# A replacement template using every kind of part (see _regexp._native_token):
+# group 0, the prefix, the suffix, literal text and a named group.
+TOKENS = [(0, []), (-1, []), (-2, []), (-3, [0x41, 0xD800, 0x1F600]), (-4, [0])]
+
 
 def random_program(r: random.Random, native: Any) -> Any:
     ops: list[list[int]] = []
@@ -73,8 +77,11 @@ def main() -> int:
             for start in (0, 1, 3):
                 try:
                     native.exec(prog, inp, start, r.random() < 0.5, 5000, 5000, r.choice([0, 32768]))
-                    native.exec_all(prog, inp, 0, False, 5000, 5000, 0)
+                    native.exec_all(prog, inp, 0, False, r.choice([1, 16, 1 << 40]), 5000, 5000, 0)
                     native.split(prog, inp, 10, 5000, 5000, 0)
+                    native.match_strs(prog, inp, False, 5000, 5000, 0)
+                    native.replace_strs(prog, inp, TOKENS, False, 5000, 5000, 0)
+                    native.split_strs(prog, inp, r.choice([1, 3, 1 << 32]), 5000, 5000, 0)
                 except RuntimeError as e:
                     if not str(e).startswith("pyecma262 internal error"):
                         raise

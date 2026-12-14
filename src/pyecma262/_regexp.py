@@ -29,6 +29,8 @@ from ._errors import RegExpSyntaxError, SurrogateSplitError
 from ._flags import Flags
 from ._parser import Syntax
 
+_native_exec: Any = None if _bridge.native is None else _bridge.native.exec
+
 _SURROGATE = _re.compile("[\ud800-\udfff]")
 
 # memoryview.cast reads in the machine's byte order, so the Python matcher's
@@ -186,7 +188,7 @@ class _Text:
         pb = self.v2p[b]
         if pa >= 0 and pb >= 0:
             return self.s[pa:pb]
-        return array("H", self.chars[a:b]).tobytes().decode("utf-16-le", "surrogatepass")
+        return array("H", self.chars[a:b]).tobytes().decode(_UTF16_NATIVE, "surrogatepass")
 
 
 class Match:
@@ -206,6 +208,15 @@ class Match:
         self._regs = regs
 
     def __getitem__(self, key: int | str) -> str | None:
+        regs = self._regs
+        if type(key) is int and 0 <= key < len(regs) >> 1:
+            # The common case, first.
+            s = regs[2 * key]
+            if s < 0:
+                return None
+            text = self._text
+            e = regs[2 * key + 1]
+            return text.s[s:e] if text.v2p is None else text.substring(s, e)
         if isinstance(key, str):
             groups = self.groups
             if groups is None or key not in groups:
@@ -357,6 +368,7 @@ class RegExp:
         "_step_limit",
         "_sticky",
         "_syntax",
+        "_tracks",
         "_unicode",
     )
 
@@ -388,6 +400,7 @@ class RegExp:
         # Flag tests as plain booleans: IntFlag operations are slow.
         self._global = bool(parsed_flags & Flags.GLOBAL)
         self._sticky = bool(parsed_flags & Flags.STICKY)
+        self._tracks = self._global or self._sticky
         self._unicode = parsed_flags.unicode_mode
         self._last_index = 0
         self._last_unit: int | None = None
@@ -506,7 +519,16 @@ class RegExp:
         """One match from ``start``, on whichever matcher is in use."""
         prog = self._native
         if prog is None:
-            return _vm.execute(self._program, text.chars, start, sticky, budget)
+            program = self._program
+            hay = text.s if text.v2p is None else None
+            if hay is not None and program.prefix and not sticky:
+                # Without the prefix there is no match, and no step is taken:
+                # say so before building the character list.
+                i = hay.find(program.prefix_str, start)
+                if i < 0 or i > text.n - program.min_length:
+                    return None
+                start = i
+            return _vm.execute(program, text.chars, start, sticky, budget, hay)
         regs: list[int] | None
         left: int
         regs, left = _bridge.native.exec(
@@ -530,7 +552,14 @@ class RegExp:
             flat: list[int]
             left: int
             flat, left = _bridge.native.exec_all(
-                prog, text.native_input(), 0, self._sticky, budget.steps, budget.max_entries, _vm._MEMO_AFTER
+                prog,
+                text.native_input(),
+                0,
+                self._sticky,
+                sys.maxsize,
+                budget.steps,
+                budget.max_entries,
+                _vm._MEMO_AFTER,
             )
             _charge(budget, left)
             return flat
@@ -552,18 +581,46 @@ class RegExp:
             self._write_last(text, 0 if regs is None else regs[1])
         return regs
 
+    def _once(self, string: str, tracks: bool) -> tuple[_Text, list[int] | None]:
+        """One match, as RegExpBuiltinExec finds it when ``tracks`` (reading
+        and writing ``last_index`` under ``g`` or ``y``), or from 0 without
+        touching ``last_index``. The native path is written out in full: it
+        is what a single exec, test or search costs."""
+        text = self._text(string)
+        prog = self._native
+        if prog is None:
+            budget = self._budget(text)
+            if tracks:
+                return text, self._builtin_exec(text, budget)
+            return text, self._exec_at(text, 0, budget)
+        n = text.n
+        last = self._read_last(text) if tracks else 0
+        regs: list[int] | None = None
+        if last <= n:
+            steps = self._step_limit
+            if steps is None:
+                steps = DEFAULT_STEP_LIMIT + STEPS_PER_CHARACTER * n
+            entries = self._entry_limit
+            if entries is None:
+                entries = DEFAULT_ENTRY_LIMIT + 2 * n
+            left: int
+            regs, left = _native_exec(prog, text.native_input(), last, self._sticky, steps, entries, _vm._MEMO_AFTER)
+            if left < 0:
+                raise _vm.Budget(steps, entries).exceeded()
+        if tracks:
+            self._write_last(text, 0 if regs is None else regs[1])
+        return text, regs
+
     # ------------------------------------------------------------ methods
 
     def exec(self, string: str) -> Match | None:
         """``RegExp.prototype.exec``: the next match, or None."""
-        text = self._text(string)
-        regs = self._builtin_exec(text, self._budget(text))
+        text, regs = self._once(string, self._tracks)
         return None if regs is None else Match(self, text, regs)
 
     def test(self, string: str) -> bool:
         """``RegExp.prototype.test``."""
-        text = self._text(string)
-        return self._builtin_exec(text, self._budget(text)) is not None
+        return self._once(string, self._tracks)[1] is not None
 
     def match(self, string: str) -> Match | list[str] | None:
         """``RegExp.prototype[Symbol.match]`` (what ``string.match(re)`` does).
@@ -576,15 +633,23 @@ class RegExp:
         text = self._text(string)
         budget = self._budget(text)
         self._write_last(text, 0)
+        if self._native is not None and text.v2p is None:
+            # The native matcher builds the strings itself.
+            strs: list[str] | None
+            left: int
+            strs, left = _bridge.native.match_strs(
+                self._native, text.native_input(), self._sticky, budget.steps, budget.max_entries, _vm._MEMO_AFTER
+            )
+            _charge(budget, left)
+            assert strs is not None
+            self._write_last(text, 0)
+            return strs or None
         flat = self._exec_all(text, budget)
         self._write_last(text, 0)
         k = 2 * (self._program.group_count + 1)
         starts, ends = flat[0::k], flat[1::k]
-        if text.v2p is None:
-            s = text.s
-            out = [s[a:b] for a, b in zip(starts, ends, strict=True)]
-        else:
-            out = [text.substring(a, b) for a, b in zip(starts, ends, strict=True)]
+        substring = text.substring
+        out = [substring(a, b) for a, b in zip(starts, ends, strict=True)]
         return out or None
 
     def match_all(self, string: str) -> Iterator[Match]:
@@ -604,6 +669,34 @@ class RegExp:
         budget = self._budget(text)
         tracks = self._global or self._sticky
         global_ = self._global
+        prog = self._native
+        if prog is not None and global_:
+            # Matches come from the native matcher in batches that grow, so
+            # that a consumer who stops early does not pay for the rest. A
+            # budget that runs out is reported once the matches found before
+            # it have been yielded, where the one-at-a-time search would.
+            k = 2 * (self._program.group_count + 1)
+            batch = 16
+            while True:
+                flat: list[int]
+                left: int
+                flat, left = _bridge.native.exec_all(
+                    prog,
+                    text.native_input(),
+                    last,
+                    self._sticky,
+                    batch,
+                    budget.steps,
+                    budget.max_entries,
+                    _vm._MEMO_AFTER,
+                )
+                for i in range(0, len(flat), k):
+                    yield Match(self, text, flat[i : i + k])
+                _charge(budget, left)
+                if len(flat) < batch * k:
+                    return
+                last = flat[-k + 1] + 1 if flat[-k] == flat[-k + 1] else flat[-k + 1]
+                batch = min(batch * 4, 4096)
         while True:
             regs = self._exec_at(text, last if tracks else 0, budget)
             if regs is None:
@@ -618,8 +711,7 @@ class RegExp:
 
         ``last_index`` is used as 0 and left unchanged.
         """
-        text = self._text(string)
-        regs = self._exec_at(text, 0, self._budget(text))
+        text, regs = self._once(string, False)
         return -1 if regs is None else text.to_python(regs[0])
 
     def replace(self, string: str, replacement: str | Callable[[Match], str]) -> str:
@@ -634,6 +726,24 @@ class RegExp:
         if not callable(replacement) and not isinstance(replacement, str):
             raise TypeError("replacement must be a str or a callable")
         budget = self._budget(text)
+        if self._global and self._native is not None and text.v2p is None and isinstance(replacement, str):
+            # The native matcher builds the new string itself.
+            tokens = _parse_template(replacement, self._program.group_count, self._program.group_names)
+            self._write_last(text, 0)
+            new: str | None
+            left: int
+            new, left = _bridge.native.replace_strs(
+                self._native,
+                text.native_input(),
+                [_native_token(t) for t in tokens],
+                self._sticky,
+                budget.steps,
+                budget.max_entries,
+                _vm._MEMO_AFTER,
+            )
+            _charge(budget, left)
+            self._write_last(text, 0)
+            return string if new is None else new
         matches: list[list[int]] = []
         if self._global:
             self._write_last(text, 0)
@@ -647,21 +757,48 @@ class RegExp:
                 matches.append(regs)
         if not matches:
             return string
-        has_names = any(name is not None for name in self._program.group_names)
+        n = text.n
+        substring = text.substring
         pieces: list[str] = []
         nxt = 0
-        for regs in matches:
-            m = Match(self, text, regs)
-            if callable(replacement):
-                rep = replacement(m)
-                if not isinstance(rep, str):
+        if callable(replacement):
+            append = pieces.append
+            s = text.s if text.v2p is None else None
+            for regs in matches:
+                rep = replacement(Match(self, text, regs))
+                if rep.__class__ is not str and not isinstance(rep, str):
                     raise TypeError(f"the replacement function returned {type(rep).__name__}, not str")
-            else:
-                rep = _substitute(m, text, regs, replacement, has_names)
-            pieces.append(text.substring(nxt, regs[0]))
-            pieces.append(rep)
-            nxt = regs[1]
-        pieces.append(text.substring(nxt, text.n))
+                append(substring(nxt, regs[0]) if s is None else s[nxt : regs[0]])
+                append(rep)
+                nxt = regs[1]
+        else:
+            tokens = _parse_template(replacement, self._program.group_count, self._program.group_names)
+            for regs in matches:
+                pieces.append(substring(nxt, regs[0]))
+                for t in tokens:
+                    if isinstance(t, str):
+                        pieces.append(t)
+                        continue
+                    if isinstance(t, tuple):
+                        # $<name>: the group of that name that participated.
+                        g = -1
+                        for i in t:
+                            if regs[2 * i] >= 0:
+                                g = i
+                        if g < 0:
+                            continue
+                    else:
+                        g = t
+                    if g >= 0:
+                        a = regs[2 * g]
+                        if a >= 0:
+                            pieces.append(substring(a, regs[2 * g + 1]))
+                    elif g == _PREFIX:
+                        pieces.append(substring(0, regs[0]))
+                    else:
+                        pieces.append(substring(regs[1], n))
+                nxt = regs[1]
+        pieces.append(substring(nxt, n))
         return "".join(pieces)
 
     def split(self, string: str, limit: int | None = None) -> list[str | None]:
@@ -688,6 +825,16 @@ class RegExp:
             return [string]
         p = q = 0
         ncap = prog.group_count
+        if self._native is not None and text.v2p is None:
+            # The native matcher builds the pieces itself.
+            pieces: list[str | None] | None
+            left: int
+            pieces, left = _bridge.native.split_strs(
+                self._native, text.native_input(), lim, budget.steps, budget.max_entries, _vm._MEMO_AFTER
+            )
+            _charge(budget, left)
+            assert pieces is not None
+            return pieces
         if self._native is not None:
             qs, flat, left = _bridge.native.split(
                 self._native, text.native_input(), lim, budget.steps, budget.max_entries, _vm._MEMO_AFTER
@@ -738,12 +885,29 @@ def _charge(budget: _vm.Budget, left: int) -> None:
     budget.steps = left
 
 
-def _substitute(m: Match, text: _Text, regs: list[int], template: str, has_names: bool) -> str:
-    """GetSubstitution."""
+_PREFIX = -1  # $`
+_SUFFIX = -2  # $'
+
+Token = str | int | tuple[int, ...]
+
+
+def _native_token(t: Token) -> tuple[int, list[int]]:
+    """A template token as native.replace_strs takes it."""
+    if isinstance(t, str):
+        return (-3, [ord(c) for c in t])
+    if isinstance(t, tuple):
+        return (-4, list(t))
+    return (t, [])
+
+
+def _parse_template(template: str, ncap: int, names: list[str | None]) -> list[Token]:
+    """GetSubstitution's reading of a replacement template, done once for all
+    matches: literal text, a group number (0 for ``$&``), ``_PREFIX`` or
+    ``_SUFFIX``, or for ``$<name>`` the numbers of the groups of that name."""
     if "$" not in template:
-        return template
-    out: list[str] = []
-    ncap = len(regs) // 2 - 1
+        return [template] if template else []
+    has_names = any(name is not None for name in names)
+    out: list[Token] = []
     i = 0
     n = len(template)
     while i < n:
@@ -751,20 +915,21 @@ def _substitute(m: Match, text: _Text, regs: list[int], template: str, has_names
         if j < 0:
             out.append(template[i:])
             break
-        out.append(template[i:j])
+        if j > i:
+            out.append(template[i:j])
         i = j
         nxt = template[i + 1] if i + 1 < n else ""
         if nxt == "$":
             out.append("$")
             i += 2
         elif nxt == "`":
-            out.append(text.substring(0, regs[0]))
+            out.append(_PREFIX)
             i += 2
         elif nxt == "&":
-            out.append(text.substring(regs[0], regs[1]))
+            out.append(0)
             i += 2
         elif nxt == "'":
-            out.append(text.substring(regs[1], text.n))
+            out.append(_SUFFIX)
             i += 2
         elif "0" <= nxt <= "9":
             two = i + 2 < n and "0" <= template[i + 2] <= "9"
@@ -774,7 +939,7 @@ def _substitute(m: Match, text: _Text, regs: list[int], template: str, has_names
                 index = int(nxt)
                 width = 1
             if 1 <= index <= ncap:
-                out.append(m[index] or "")
+                out.append(index)
             else:
                 out.append(template[i : i + 1 + width])
             i += 1 + width
@@ -784,14 +949,13 @@ def _substitute(m: Match, text: _Text, regs: list[int], template: str, has_names
                 out.append("$<")
                 i += 2
             else:
-                groups = m.groups
-                assert groups is not None
-                out.append(groups.get(template[i + 2 : gt]) or "")
+                name = template[i + 2 : gt]
+                out.append(tuple(g for g, x in enumerate(names, start=1) if x == name))
                 i = gt + 1
         else:
             out.append("$")
             i += 1
-    return "".join(out)
+    return out
 
 
 _LINE_TERMINATORS = {
