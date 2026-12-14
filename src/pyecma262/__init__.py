@@ -8,6 +8,7 @@ default. It never recurses on pattern structure, and every match runs under a
 step budget.
 """
 
+from ._bridge import BACKEND
 from ._errors import (
     RegExpError,
     RegExpLimitError,
@@ -21,6 +22,7 @@ from ._regexp import Match, RegExp, compile, escape
 from ._unicode import UNICODE_VERSION
 
 __all__ = [
+    "BACKEND",
     "MAX_NESTING_DEPTH",
     "UNICODE_VERSION",
     "Flags",

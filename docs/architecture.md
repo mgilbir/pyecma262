@@ -10,9 +10,9 @@ step for step and bounds what it costs (see "Bounded execution").
 ## Pipeline
 
 ```
-pattern ──> _parser ──> AST (_ast) ──> _compiler ──> Program ──> _vm.execute
-                                                                     ^
-string ──> _regexp._Text (index maps) ────────────────────────────────┘
+pattern ──> _parser ──> AST (_ast) ──> _compiler ──> Program ──┬──> _vm.execute
+                                                              └──> _bridge ──> _native
+string ──> _regexp._Text (index maps, characters) ──> either matcher
 ```
 
 - **`_parser`** reads the pattern as UTF-16 code units (combining surrogate
@@ -25,6 +25,9 @@ string ──> _regexp._Text (index maps) ────────────�
   the AST uses an explicit work stack.
 - **`_vm`** runs a program over a list of integers (the characters) from a
   start position.
+- **`_native`** (`native/src/lib.rs`, Rust) is the same matcher compiled. When
+  it is installed, `_bridge` converts each compiled program for it once, and
+  all matching runs there; see "Two matchers".
 - **`_regexp`** is the public API: the String and RegExp built-ins written
   against the matcher, and the translation between the matcher's indices and
   Python's.
@@ -114,6 +117,33 @@ A lookaround pushes a barrier frame and runs its body on the same stack. When
 the body succeeds, everything above the barrier is discarded, which is what
 makes lookarounds atomic. When backtracking reaches the barrier, the body has
 failed. Negative lookarounds swap the two outcomes.
+
+## Two matchers
+
+The native matcher is a port of `_vm`, not a different engine: it takes the
+same program (flattened by `_bridge` into integer lists, sets as sorted ranges
+with an ASCII table), backtracks in the same order and charges the same steps,
+and its failure memo switches on at the same step with the same keys. Results
+and step counts must be identical, which `tests/test_backends.py` checks
+directly; a budget therefore runs out at the same point on either.
+
+The string crosses once per `_Text` as bytes of a fixed width: its ASCII bytes,
+its UTF-16 code units when it has no astral characters (without `u`/`v`), its
+code points when it has no surrogates (with them), and otherwise the mapped
+characters as 32-bit values. Rust copies them into its own array, so nothing
+depends on CPython's string layout. `exec_all` (for `match` and `replace` with
+`g`) and `split` run their whole loop in one call; `exec`, `test`, `search`
+and `match_all` make one call per match. Calls on inputs of 16,384 characters
+or more release the GIL.
+
+Programs are validated when they are built (every jump, register, matcher,
+table and trie index in range, repetition bounds, a `MATCH` at the end,
+lookaround ends where they belong). What validation cannot see, such as a
+jump into the middle of a lookaround, the matcher reports as an internal
+`RuntimeError`; pyecma262's compiler never produces such programs, and a
+fuzzer that feeds random programs to the matcher has found no panics. The
+crate forbids `unsafe` code, so every index is bounds-checked. The stacks
+are heap vectors bounded by the entry budget.
 
 ## Case-insensitive matching
 

@@ -16,18 +16,27 @@ surrogate halves as lone surrogate code points.
 from __future__ import annotations
 
 import re as _re
+import sys
 from array import array
 from collections.abc import Callable, Iterator
+from typing import Any
 
+from . import _bridge, _vm
 from . import _compiler as C
 from . import _parser as P
 from . import _unicode as U
-from . import _vm
 from ._errors import RegExpSyntaxError, SurrogateSplitError
 from ._flags import Flags
 from ._parser import Syntax
 
 _SURROGATE = _re.compile("[\ud800-\udfff]")
+
+# memoryview.cast reads in the machine's byte order, so the Python matcher's
+# character lists are decoded from encodings in that order; the native
+# matcher always receives little-endian bytes.
+_UTF16_NATIVE = "utf-16-le" if sys.byteorder == "little" else "utf-16-be"
+_UTF32_NATIVE = "utf-32-le" if sys.byteorder == "little" else "utf-32-be"
+_U32_TYPECODE = next(t for t in "ILQ" if array(t).itemsize == 4)
 
 DEFAULT_STEP_LIMIT = 1_000_000
 """Steps every operation may take, plus ``STEPS_PER_CHARACTER`` per character of input."""
@@ -41,33 +50,74 @@ DEFAULT_ENTRY_LIMIT = 1_000_000
 class _Text:
     """A Python string prepared for matching.
 
-    ``chars`` is what the matcher sees. ``v2p[i]`` is the Python index of
-    matcher index ``i``, or -1 inside a surrogate pair; ``v2p`` is None when
-    the two index spaces coincide, which is the case for every string without
-    surrogate code points under ``u``/``v`` and every string without astral
-    characters otherwise.
+    ``chars`` is what the Python matcher sees, ``native_input()`` what the
+    native one sees; each is built on first use. ``v2p[i]`` is the Python
+    index of matcher index ``i``, or -1 inside a surrogate pair; ``v2p`` is
+    None when the two index spaces coincide, which is the case for every
+    string without surrogate code points under ``u``/``v`` and every string
+    without astral characters otherwise.
     """
 
-    __slots__ = ("chars", "n", "p2v", "s", "unicode", "v2p")
+    __slots__ = ("_chars", "_form", "_input", "n", "p2v", "s", "unicode", "v2p")
 
     def __init__(self, s: str, unicode: bool) -> None:
         self.s = s
         self.unicode = unicode
         self.v2p: list[int] | None = None
         self.p2v: list[int] | None = None
+        self._chars: list[int] | None = None
+        self._input: Any = None
+        # How the matcher's characters derive from s: 1, its ASCII bytes;
+        # 2, its UTF-16 code units (one per character); 4, its code points;
+        # 0, a mapping (see _map) that leaves the characters in _chars.
+        self._form = 0
+        self.n = len(s)
         if s.isascii():
-            self.chars = list(s.encode("ascii"))
+            self._form = 1
         elif unicode and _SURROGATE.search(s) is None:
-            self.chars = memoryview(s.encode("utf-32-le")).cast("I").tolist()
+            self._form = 4
+        elif not unicode and len(s.encode("utf-16-le", "surrogatepass")) == 2 * len(s):
+            self._form = 2
         else:
-            units = memoryview(s.encode("utf-16-le", "surrogatepass")).cast("H").tolist()
-            if not unicode and len(units) == len(s):
-                self.chars = units
-            else:
-                self._map(units)
-        self.n = len(self.chars)
+            chars = self._map(memoryview(s.encode(_UTF16_NATIVE, "surrogatepass")).cast("H").tolist())
+            self._chars = chars
+            self.n = len(chars)
 
-    def _map(self, units: list[int]) -> None:
+    @property
+    def chars(self) -> list[int]:
+        """The characters the Python matcher works on."""
+        chars = self._chars
+        if chars is None:
+            if self._form == 1:
+                chars = list(self.s.encode("ascii"))
+            elif self._form == 4:
+                chars = memoryview(self.s.encode(_UTF32_NATIVE)).cast("I").tolist()
+            else:
+                chars = memoryview(self.s.encode(_UTF16_NATIVE, "surrogatepass")).cast("H").tolist()
+            self._chars = chars
+        return chars
+
+    def native_input(self) -> Any:
+        """The characters as the native matcher's Input."""
+        inp = self._input
+        if inp is None:
+            form = self._form
+            if form == 1:
+                data, width = self.s.encode("ascii"), 1
+            elif form == 4:
+                data, width = self.s.encode("utf-32-le"), 4
+            elif form == 2:
+                data, width = self.s.encode("utf-16-le", "surrogatepass"), 2
+            else:
+                packed = array(_U32_TYPECODE, self.chars)
+                if sys.byteorder == "big":
+                    packed.byteswap()
+                data, width = packed.tobytes(), 4
+            inp = self._input = _bridge.native.Input(data, width)
+        return inp
+
+    def _map(self, units: list[int]) -> list[int]:
+        """Sets up v2p and p2v; returns the matcher's characters."""
         s = self.s
         nu = len(units)
         # Code unit offset of every Python index, and back (-1 inside an
@@ -82,11 +132,12 @@ class _Text:
         for p, x in enumerate(p2u):
             u2p[x] = p
         # Code unit offset of every matcher index.
+        chars: list[int]
         if not self.unicode:
-            self.chars = units
+            chars = units
             v2u = list(range(nu + 1))
         else:
-            chars: list[int] = []
+            chars = []
             v2u = []
             i = 0
             while i < nu:
@@ -99,7 +150,6 @@ class _Text:
                     chars.append(c)
                     i += 1
             v2u.append(nu)
-            self.chars = chars
         # The matcher index of the character containing each code unit.
         u2v = [0] * (nu + 1)
         for v in range(len(v2u) - 1):
@@ -108,6 +158,7 @@ class _Text:
         u2v[nu] = len(v2u) - 1
         self.v2p = [u2p[x] for x in v2u]
         self.p2v = [u2v[x] for x in p2u]
+        return chars
 
     def to_python(self, v: int) -> int:
         if self.v2p is None:
@@ -297,12 +348,16 @@ class RegExp:
         "_cache",
         "_entry_limit",
         "_flags",
+        "_global",
         "_last_index",
         "_last_unit",
+        "_native",
         "_pattern",
         "_program",
         "_step_limit",
+        "_sticky",
         "_syntax",
+        "_unicode",
     )
 
     def __init__(
@@ -329,6 +384,11 @@ class RegExp:
         self._syntax = syntax
         ast = P.parse(pattern, parsed_flags, syntax)
         self._program = C.compile_pattern(ast, parsed_flags.unicode_mode)
+        self._native = None if _bridge.native is None else _bridge.to_native(self._program)
+        # Flag tests as plain booleans: IntFlag operations are slow.
+        self._global = bool(parsed_flags & Flags.GLOBAL)
+        self._sticky = bool(parsed_flags & Flags.STICKY)
+        self._unicode = parsed_flags.unicode_mode
         self._last_index = 0
         self._last_unit: int | None = None
         self._step_limit = step_limit
@@ -429,7 +489,7 @@ class RegExp:
         cached = self._cache
         if cached is not None and cached.s is s:
             return cached
-        text = _Text(s, self._flags.unicode_mode)
+        text = _Text(s, self._unicode)
         self._cache = text
         return text
 
@@ -442,16 +502,50 @@ class RegExp:
             entries = DEFAULT_ENTRY_LIMIT + 2 * text.n
         return _vm.Budget(steps, entries)
 
+    def _run(self, text: _Text, start: int, sticky: bool, budget: _vm.Budget) -> list[int] | None:
+        """One match from ``start``, on whichever matcher is in use."""
+        prog = self._native
+        if prog is None:
+            return _vm.execute(self._program, text.chars, start, sticky, budget)
+        regs: list[int] | None
+        left: int
+        regs, left = _bridge.native.exec(
+            prog, text.native_input(), start, sticky, budget.steps, budget.max_entries, _vm._MEMO_AFTER
+        )
+        _charge(budget, left)
+        return regs
+
     def _exec_at(self, text: _Text, last: int, budget: _vm.Budget) -> list[int] | None:
         """RegExpBuiltinExec's matching, in matcher indices: the match found
         from ``last`` (honouring ``y``), without touching ``last_index``."""
         if last > text.n:
             return None
-        return _vm.execute(self._program, text.chars, last, bool(self._flags & Flags.STICKY), budget)
+        return self._run(text, last, self._sticky, budget)
+
+    def _exec_all(self, text: _Text, budget: _vm.Budget) -> list[int]:
+        """The registers of every match of a global search from 0, one after
+        another (``2 * (group_count + 1)`` per match)."""
+        prog = self._native
+        if prog is not None:
+            flat: list[int]
+            left: int
+            flat, left = _bridge.native.exec_all(
+                prog, text.native_input(), 0, self._sticky, budget.steps, budget.max_entries, _vm._MEMO_AFTER
+            )
+            _charge(budget, left)
+            return flat
+        out: list[int] = []
+        last = 0
+        while True:
+            regs = self._exec_at(text, last, budget)
+            if regs is None:
+                return out
+            out.extend(regs)
+            last = regs[1] + 1 if regs[0] == regs[1] else regs[1]
 
     def _builtin_exec(self, text: _Text, budget: _vm.Budget) -> list[int] | None:
         """RegExpBuiltinExec, including its reads and writes of ``last_index``."""
-        tracks = bool(self._flags & (Flags.GLOBAL | Flags.STICKY))
+        tracks = self._global or self._sticky
         last = self._read_last(text) if tracks else 0
         regs = self._exec_at(text, last, budget)
         if tracks:
@@ -477,20 +571,21 @@ class RegExp:
         Without ``g`` this is ``exec``. With it, the list of every matched
         string, or None if there are none.
         """
-        if not self._flags & Flags.GLOBAL:
+        if not self._global:
             return self.exec(string)
         text = self._text(string)
         budget = self._budget(text)
         self._write_last(text, 0)
-        out: list[str] = []
-        last = 0
-        while True:
-            regs = self._exec_at(text, last, budget)
-            if regs is None:
-                self._write_last(text, 0)
-                return out or None
-            out.append(text.substring(regs[0], regs[1]))
-            last = regs[1] + 1 if regs[0] == regs[1] else regs[1]
+        flat = self._exec_all(text, budget)
+        self._write_last(text, 0)
+        k = 2 * (self._program.group_count + 1)
+        starts, ends = flat[0::k], flat[1::k]
+        if text.v2p is None:
+            s = text.s
+            out = [s[a:b] for a, b in zip(starts, ends, strict=True)]
+        else:
+            out = [text.substring(a, b) for a, b in zip(starts, ends, strict=True)]
+        return out or None
 
     def match_all(self, string: str) -> Iterator[Match]:
         """``RegExp.prototype[Symbol.matchAll]``: an iterator of matches.
@@ -507,8 +602,8 @@ class RegExp:
 
     def _iterate(self, text: _Text, last: int) -> Iterator[Match]:
         budget = self._budget(text)
-        tracks = bool(self._flags & (Flags.GLOBAL | Flags.STICKY))
-        global_ = bool(self._flags & Flags.GLOBAL)
+        tracks = self._global or self._sticky
+        global_ = self._global
         while True:
             regs = self._exec_at(text, last if tracks else 0, budget)
             if regs is None:
@@ -540,16 +635,12 @@ class RegExp:
             raise TypeError("replacement must be a str or a callable")
         budget = self._budget(text)
         matches: list[list[int]] = []
-        if self._flags & Flags.GLOBAL:
+        if self._global:
             self._write_last(text, 0)
-            last = 0
-            while True:
-                regs = self._exec_at(text, last, budget)
-                if regs is None:
-                    self._write_last(text, 0)
-                    break
-                matches.append(regs)
-                last = regs[1] + 1 if regs[0] == regs[1] else regs[1]
+            flat = self._exec_all(text, budget)
+            self._write_last(text, 0)
+            k = 2 * (self._program.group_count + 1)
+            matches = [flat[i : i + k] for i in range(0, len(flat), k)]
         else:
             regs = self._builtin_exec(text, budget)
             if regs is not None:
@@ -592,11 +683,30 @@ class RegExp:
         prog = self._program
         size = text.n
         if size == 0:
-            if _vm.execute(prog, text.chars, 0, True, budget) is not None:
+            if self._run(text, 0, True, budget) is not None:
                 return out
             return [string]
         p = q = 0
         ncap = prog.group_count
+        if self._native is not None:
+            qs, flat, left = _bridge.native.split(
+                self._native, text.native_input(), lim, budget.steps, budget.max_entries, _vm._MEMO_AFTER
+            )
+            _charge(budget, left)
+            k = 2 * (ncap + 1)
+            for j, q in enumerate(qs):
+                regs = flat[j * k : (j + 1) * k]
+                out.append(text.substring(p, q))
+                if len(out) == lim:
+                    return out
+                p = min(regs[1], size)
+                for i in range(1, ncap + 1):
+                    s = regs[2 * i]
+                    out.append(None if s < 0 else text.substring(s, regs[2 * i + 1]))
+                    if len(out) == lim:
+                        return out
+            out.append(text.substring(p, size))
+            return out
         while q < size:
             regs = _vm.execute(prog, text.chars, q, True, budget)
             if regs is None:
@@ -618,6 +728,14 @@ class RegExp:
             q = p
         out.append(text.substring(p, size))
         return out
+
+
+def _charge(budget: _vm.Budget, left: int) -> None:
+    """Records what a native call left of the budget; raises if it ran out."""
+    if left < 0:
+        budget.steps = -1
+        raise budget.exceeded()
+    budget.steps = left
 
 
 def _substitute(m: Match, text: _Text, regs: list[int], template: str, has_names: bool) -> str:

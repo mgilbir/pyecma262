@@ -1,6 +1,6 @@
 # pyecma262
 
-ECMAScript (JavaScript) regular expressions in pure Python, following the
+ECMAScript (JavaScript) regular expressions for Python, following the
 ECMA-262 specification: the same patterns, the same matches, the same errors as
 JavaScript's `RegExp`.
 
@@ -15,6 +15,8 @@ JavaScript's `RegExp`.
 - Unicode 18.0 tables built in, so results do not depend on the Python version.
 - Safe on untrusted patterns and input: nothing recurses on pattern structure,
   and every operation runs under a step budget.
+- Fast: matching runs in a native (Rust) matcher, about as fast as Python's
+  `re`, with a pure-Python matcher that gives identical results as a fallback.
 - No dependencies. Python 3.12 or later.
 
 ## Installation
@@ -172,6 +174,39 @@ pyecma262._errors.StepLimitError: match exceeded its budget of 1004000 steps
 
 ```
 
+## Performance
+
+The parser and compiler are Python; matching runs in a native matcher written
+in Rust, built for the stable ABI (one wheel for every Python from 3.12). It is
+a port of the pure-Python matcher that gives the same results and charges the
+same steps, so a budget runs out at the same point on either. Where no wheel
+fits and no Rust toolchain is available, installation falls back to the
+pure-Python matcher, which is correct but 10 to 50 times slower.
+`pyecma262.BACKEND` says which one is running (`"native"` or `"python"`); the
+environment variable `PYECMA262_BACKEND` can force either (`native` makes the
+import fail when the native matcher is missing).
+
+Time per operation, in milliseconds (AMD Ryzen 9 6900HX, Python 3.12, Node 26;
+`re` cannot run `\p{L}`, so it ran `[^\W\d_]`):
+
+| Operation                                    | pyecma262 | pure Python |   `re` |  Node |
+| -------------------------------------------- | --------: | ----------: | -----: | ----: |
+| literal search, 1 MB, no match               |      0.44 |         4.7 |   0.22 |  0.01 |
+| `\d+`, all matches, 100 KB                   |      0.50 |         8.4 |   1.00 |  0.17 |
+| `\b\w+\b`, all matches, 100 KB               |      3.81 |        59.6 |   2.80 |  0.49 |
+| `[\w.+-]+@[\w-]+\.[\w.]+`, all, 100 KB        |      1.33 |        60.1 |   2.03 |  0.46 |
+| `the` with `i`, all matches, 100 KB          |      0.51 |         8.3 |   0.63 |  0.12 |
+| `fox\|dog\|cat\|bird\|fish`, all, 100 KB       |      1.13 |        17.8 |   0.80 |  0.24 |
+| `\p{L}+` with `u`, all matches, 100 KB       |      2.73 |        32.2 |   2.32 |  0.43 |
+| `^.*$` with `m`, all matches, 100 KB         |      0.37 |         8.9 |   0.21 |  0.17 |
+| compile 30 small patterns                    |      1.87 |         1.5 |   0.21 |       |
+
+On catastrophic patterns the failure memo (see Safety) keeps pyecma262 linear
+where backtracking engines are exponential: `(a+)+b` against 24 `a`s and a `!`
+takes 1,060 ms in `re` and 145 ms in Node, and 0.3 ms here; against 100,000
+`a`s it takes 21 ms. The native matcher releases the GIL on inputs of 16,384
+characters or more.
+
 ## Errors
 
 All exceptions derive from `RegExpError`:
@@ -198,7 +233,8 @@ All exceptions derive from `RegExpError`:
 
 ## Testing
 
-The test suite runs about 5,700 tests:
+The test suite runs about 5,750 tests, on whichever matcher is installed (CI
+runs it on both):
 
 - **Test262.** Every RegExp test of the official ECMAScript conformance suite
   that can apply to a library (67,814 assertions from 1,051 files, the syntax
@@ -210,8 +246,11 @@ The test suite runs about 5,700 tests:
   memo on from the first step.
 - **Hand-written tables** of semantics, syntax per grammar, surrogate pairs and
   limits, each checked against Node by `tools/difftest/check_tables.py`.
+- **The two matchers against each other.** The differential cases and more run
+  on both, which must agree on every result and on the steps each operation
+  charged, including under budgets cut to just below what an operation needs.
 
-The tests have been checked to fail when bugs are planted in the engine.
+The tests have been checked to fail when bugs are planted in either matcher.
 See [CONTRIBUTING.md](CONTRIBUTING.md) to run and regenerate them, and
 [docs/architecture.md](docs/architecture.md) for how the engine works.
 

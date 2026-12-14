@@ -27,8 +27,25 @@ classifiers = [
 Repository = "https://github.com/mgilbir/pyecma262"
 
 [build-system]
-requires = ["uv_build>=0.13.6,<0.14.0"]
-build-backend = "uv_build"
+requires = ["setuptools>=84.2.1", "setuptools-rust>=1.14.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pyecma262 = ["py.typed", "*.pyi"]
+
+[tool.uv]
+# Rebuild the native matcher when its sources change.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "setup.py" },
+    { file = "native/Cargo.toml" },
+    { file = "native/Cargo.lock" },
+    { file = "native/src/**/*.rs" },
+    { env = "PYECMA262_PURE" },
+]
 
 [dependency-groups]
 dev = [

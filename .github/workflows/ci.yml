@@ -20,15 +20,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy
+      - run: cargo fmt --check
+        working-directory: native
+      - run: cargo clippy --release --locked -- -D warnings
+        working-directory: native
 
   test:
     # Every supported Python on Linux. macOS and Windows run the newest one:
-    # the engine is pure Python, so what they would catch is a platform
-    # difference (paths, encodings), not one between interpreters.
+    # the native matcher is built for the stable ABI, so what they would
+    # catch is a platform difference, not one between interpreters. Each job
+    # runs the suite on the native matcher (which must have been built: the
+    # build skips it quietly when it fails) and on the pure-Python one.
     name: Test (Python ${{ matrix.python }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -46,8 +53,16 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: uv sync --locked
-      - run: uv run pytest
+      - name: Test the native matcher
+        run: uv run pytest
+        env:
+          PYECMA262_BACKEND: native
+      - name: Test the pure-Python matcher
+        run: uv run pytest
+        env:
+          PYECMA262_BACKEND: python
 
   tables:
     # The hand-written expectations in tests/semantics_cases.py must be what
@@ -69,9 +84,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: uv build
-      - name: Install the wheel alone and use it
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build the sdist and, from it, the native wheel
+        run: uv build
+      - name: Build the pure-Python wheel
+        run: uv build --wheel --out-dir dist/pure
+        env:
+          PYECMA262_PURE: "1"
+      - name: Install each wheel alone and use it
         run: |
-          uv venv /tmp/wheel-check
-          uv pip install --python /tmp/wheel-check dist/*.whl
-          /tmp/wheel-check/bin/python -c "import pyecma262 as R; assert R.compile(r'(?<y>\d{4})', 'u').exec('in 2026')['y'] == '2026'; print(R.UNICODE_VERSION)"
+          check='import pyecma262 as R, sys; assert R.compile(r"(?<y>\d{4})", "u").exec("in 2026")["y"] == "2026"; assert R.BACKEND == sys.argv[1], R.BACKEND; print(R.BACKEND, R.UNICODE_VERSION)'
+          use() {
+            uv venv --clear --python 3.12 /tmp/wheel-check
+            uv pip install --python /tmp/wheel-check "$1"
+            /tmp/wheel-check/bin/python -I -c "$check" "$2"
+          }
+          use dist/*-abi3-*.whl native
+          use dist/pure/*-py3-none-any.whl python

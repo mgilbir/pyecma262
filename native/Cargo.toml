@@ -1,0 +1,19 @@
+[package]
+name = "pyecma262-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Native matcher for pyecma262"
+license = "MIT"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py312"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

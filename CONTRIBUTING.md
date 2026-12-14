@@ -3,29 +3,66 @@
 The priorities are, in order: correctness, security, performance. A change
 that makes the engine faster at the cost of a wrong answer, or of an unbounded
 match, is not an improvement. The library has no runtime dependencies and
-should keep it that way.
+should keep it that way; the native matcher depends on PyO3 alone.
 
 ## Development setup
 
-You need [uv](https://docs.astral.sh/uv/). Node.js (any current LTS) is only
-needed to regenerate test data or to check the hand-written test tables.
+You need [uv](https://docs.astral.sh/uv/) and a stable Rust toolchain
+([rustup](https://rustup.rs/)). Node.js (any current LTS) is only needed to
+regenerate test data or to check the hand-written test tables.
 
 ```
-uv sync
-uv run pytest                 # the whole suite, about two minutes
+uv sync                                          # builds the native matcher (release mode)
+PYECMA262_BACKEND=native uv run pytest           # about eight minutes
+PYECMA262_BACKEND=python uv run pytest           # about two and a half
 uv run ruff check .
 uv run ruff format --check .
-uv run mypy                   # strict, over src, tests and tools
+uv run mypy                                      # strict, over src, tests and tools
+(cd native && cargo fmt --check && cargo clippy --release -- -D warnings)
 ```
 
-CI runs all four on Python 3.12 to 3.15, plus `check_tables.py` (below) and a
-wheel build. A change is ready when they all pass.
+`uv sync` rebuilds the extension whenever a file under `native/` changes.
+Without a Rust toolchain the build skips it with a warning and the package
+uses the pure-Python matcher, which is why the native run should set
+`PYECMA262_BACKEND=native`: then a missing extension is an import error, not a
+quietly slower test run. `PYECMA262_PURE=1 uv build --wheel` builds a
+pure-Python wheel.
+
+CI runs the suite on both matchers on Python 3.12 to 3.15, plus the linters,
+`check_tables.py` (below) and the wheel builds. A change is ready when they
+all pass.
+
+## Two matchers
+
+`src/pyecma262/_vm.py` (Python) and `native/src/lib.rs` (Rust) are the same
+matcher, instruction for instruction, and must stay so: the same results, the
+same backtracking order, the same step charges, the same budget checks and
+the same moment the failure memo switches on. A change to one is a change to
+both, in the same commit. `test_backends.py` runs the differential fixture,
+the hand-written tables, generated loop cases and long inputs on both and
+compares results and the steps left after every operation, also under step
+budgets cut to just below and exactly at what an operation needs, a tiny
+entry limit, and the memo on from the first step. It is skipped when the
+native matcher is not installed.
+
+`_bridge.py` flattens a compiled `Program` into the integer lists the Rust
+`Program` takes. The Rust side validates every index on construction, so a
+malformed program is a `ValueError`, and reports a broken invariant it meets
+while matching as a `RuntimeError` instead of panicking. The crate forbids
+`unsafe` code. After changing the Rust matcher, run
+
+```
+uv run python tools/native/fuzz_programs.py --seed <n> --programs 200000
+```
+
+which feeds it random programs and fails on any panic.
 
 ## What the tests are
 
 | File                          | What it checks                                                           |
 | ----------------------------- | ------------------------------------------------------------------------ |
 | `test_test262.py`             | every applicable RegExp assertion and syntax test of Test262             |
+| `test_backends.py`            | the native matcher against the Python one: results and step counts       |
 | `test_unicode_properties.py`  | Test262's property escape tests, against the Unicode 18 tables           |
 | `test_differential.py`        | about 380,000 cases recorded from Node, with the memo off and forced on  |
 | `test_semantics.py`           | hand-written matching cases, with the memo off and forced on             |
@@ -57,9 +94,11 @@ so the files stay reviewable and survive editors and tools that mangle them.
 ### A test must be seen to fail
 
 Before relying on a new test, break the code it is meant to watch and check
-that it fails, then restore the code. When doing this, disable bytecode
-caching: a same-size edit undone within the same second can otherwise leave
-Python running the stale bytecode of the edit.
+that it fails, then restore the code. In the Rust matcher, rebuild after each
+edit (`uv sync`, or `cargo build --release` in `native/` and copy
+`target/release/lib_native.so` over `src/pyecma262/_native.abi3.so`). In
+Python, disable bytecode caching: a same-size edit undone within the same
+second can otherwise leave Python running the stale bytecode of the edit.
 
 ```
 export PYTHONDONTWRITEBYTECODE=1
