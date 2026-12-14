@@ -452,12 +452,9 @@ impl Input {
         }
         let chars = match width {
             1 => Chars::U8(b.to_vec()),
-            2 => Chars::U16(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()),
+            2 => Chars::U16(b.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()),
             4 => {
-                let v: Vec<u32> = b
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
+                let v: Vec<u32> = b.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
                 if v.iter().any(|&c| c > 0x10FFFF) {
                     return Err(PyValueError::new_err("input character out of range"));
                 }
