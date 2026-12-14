@@ -1,0 +1,190 @@
+# Architecture
+
+pyecma262 is a backtracking matcher, because ECMAScript's semantics are
+backtracking semantics. Backreferences, lookarounds and the exact order in which
+alternatives and quantifiers are tried (which decides what the captures hold)
+are defined by the specification's continuation-passing matcher, and an
+automaton cannot reproduce them in general. The engine follows that matcher
+step for step and bounds what it costs (see "Bounded execution").
+
+## Pipeline
+
+```
+pattern ──> _parser ──> AST (_ast) ──> _compiler ──> Program ──> _vm.execute
+                                                                     ^
+string ──> _regexp._Text (index maps) ────────────────────────────────┘
+```
+
+- **`_parser`** reads the pattern as UTF-16 code units (combining surrogate
+  pairs under `u`/`v`) in a single pass, with explicit stacks for open groups
+  and for nested `v`-mode classes. It produces the final character sets:
+  escapes, classes, case closure and `v`-mode set operations are all evaluated
+  here, under the flags in effect where they appear (modifiers included). It
+  checks every early error, counts groups and resolves group names.
+- **`_compiler`** turns the AST into a flat instruction list. Every walk over
+  the AST uses an explicit work stack.
+- **`_vm`** runs a program over a list of integers (the characters) from a
+  start position.
+- **`_regexp`** is the public API: the String and RegExp built-ins written
+  against the matcher, and the translation between the matcher's indices and
+  Python's.
+
+Nothing recurses on the structure of the pattern anywhere, so no pattern can
+exhaust Python's stack. `MAX_NESTING_DEPTH` (200) bounds how deeply groups and
+`v`-mode classes may nest; deeper patterns raise `RegExpLimitError`.
+
+## Grammars
+
+- `u` or `v`: the Unicode grammar of ECMA-262 22.2.1. Annex B never applies.
+- Neither, with `Syntax.ANNEX_B` (the default): the grammar as amended by
+  Annex B.1.2, which is what browsers and Node accept.
+- Neither, with `Syntax.STRICT`: the main grammar alone.
+
+Annex B needs to know, before parsing, whether the pattern has named groups
+(`\k` means something else without them) and how many groups it has (a
+DecimalEscape larger than the count is a legacy octal escape). A prescan
+computes both; the parser then checks its own counts agree with it.
+
+## Index spaces
+
+JavaScript strings are UTF-16. Without `u`/`v` the matcher works on code
+units; with them, on code points. `_Text` converts a Python string into that
+list of characters once and keeps maps between matcher indices and Python
+indices. The built-in algorithms (`exec`, `replace`, `split`, `matchAll`, ...)
+run in matcher indices, which is equivalent to the specification's code unit
+indices because every position they touch is a character boundary in that
+space.
+
+A Python index is always a code point boundary. Without `u`/`v` a match can
+begin or end between the halves of a surrogate pair; such a position has no
+Python index. Strings are still available (a half is a lone surrogate, as in
+JavaScript), but asking for the position raises `SurrogateSplitError`. A
+`RegExp` whose `lastIndex` falls inside a pair keeps that code unit position
+internally, so global and sticky matching continue exactly as in JavaScript;
+only reading `last_index` raises.
+
+A Python string can hold a pair as two separate lone surrogates, which as
+UTF-16 is the same string as the character they encode, and is treated so.
+Under `u`/`v` a `last_index` between them names the middle of a code point;
+matching then starts at the code point's start and the match reports that
+start as its index, as V8 does. (The specification would report the
+`lastIndex` itself as the index.)
+
+## The program
+
+Registers hold, for each group `g`, its start and end in slots `2g` and
+`2g + 1` (-1 when undefined; group 0 is the whole match), then a counter and an
+iteration mark for each counted loop.
+
+Quantifiers are loops, never copies of their body:
+
+- A quantifier over a single character (a character, a set, `.`) is one `STAR`
+  instruction that scans as far as it may in one step and then gives characters
+  back one at a time on backtracking.
+- `?`, `*` and `+` over a body that cannot match empty are a `SPLIT` and a
+  `JMP`, with a `RESET` of the body's captures for each iteration.
+- Everything else is a counted loop: `LOOP_INIT` zeroes a counter, `LOOP`
+  decides whether to iterate (greedy or lazy, by the counter against the
+  bounds), `LOOP_ITER` records where the iteration began and resets the body's
+  captures, and `LOOP_END` rejects an iteration past the minimum that matched
+  empty (the specification's empty check) and counts the iteration.
+
+So `a{1000000}` or `(?:ab){3,99999999999999999999}` is a handful of
+instructions, and a program is linear in the size of its pattern. Bounds above
+2^62 are clamped, which is unreachable by any input.
+
+Lookbehind bodies are compiled backwards: their items in reverse order, with
+`_B` opcodes that read the character before the position, which is the
+specification's `direction = backward`. Backreferences inside a lookbehind
+compare backwards for the same reason.
+
+The compiler also records a set every match must begin with (used to skip
+start positions quickly) and a lower bound on the length of any match (start
+positions closer than that to the end are never tried).
+
+## The matcher
+
+`execute` is one loop over the instructions with an explicit backtrack stack.
+Its frames are a resume point (`pc`, position), a greedy `STAR` that can give
+back characters, a lazy `STAR` that can take more, and a lookaround barrier.
+Register writes go to an undo log; every frame remembers the log's length, so
+backtracking restores the registers it saw.
+
+A lookaround pushes a barrier frame and runs its body on the same stack. When
+the body succeeds, everything above the barrier is discarded, which is what
+makes lookarounds atomic. When backtracking reaches the barrier, the body has
+failed. Negative lookarounds swap the two outcomes.
+
+## Case-insensitive matching
+
+Canonicalize (ECMA-262 22.2.2.7.3) is the legacy uppercase rule without
+`u`/`v` and simple case folding with them. Rather than canonicalize at match
+time, the compiler closes every set under case: a character or set matches
+whatever canonicalizes to the same value as one of its members. A
+backreference compares canonical values through a table.
+
+Under `v`, a negated escape (`\P{...}`, `\W`, `\D`, `\S`) complements the case
+closed set (MaybeSimpleCaseFolding then CharacterComplement), while under `u`
+the complement is taken first and the class is closed afterwards. The two
+differ for sets that are not closed under case: `/\P{Lu}/iu` matches `A`,
+`/\P{Lu}/iv` does not. Strings in `v`-mode classes are stored folded and
+compared against folded input.
+
+## Bounded execution
+
+Two budgets bound every operation, where an operation is one `exec`, `test`
+or `search`, or a whole `replace`, `split`, `match` or `match_all`, which
+share one budget across all the matching they do:
+
+- **Steps**: every instruction is a step, and a `STAR` scan or a
+  backreference comparison costs a step per character. The default is
+  1,000,000 plus 100 per character of input.
+- **Entries**: the backtrack stack, the undo log and the memo together may hold
+  1,000,000 entries plus 2 per character.
+
+Running out raises `StepLimitError`. Both budgets are checked every 4,096 steps
+and charged in full when a match ends, so the overshoot is small and bounded.
+
+### The failure memo
+
+Without backreferences, captures cannot affect whether the rest of a match
+succeeds. What can is the program counter, the position, and, for each counted
+loop around the instruction, its counter (or just "at least the minimum" when
+the loop is unbounded) and whether its iteration began at this position (for
+the empty check). After 32,768 steps the matcher starts recording that state
+at every choice point outside lookarounds. A state recorded before has either
+failed or is in progress, so it is not explored again. That makes the classic
+catastrophic patterns, `(a+)+b`, `(a|a)*b`, `(a*)*b`, polynomial, and most of
+them linear.
+
+A `STAR` explores many positions in one instruction, so with the memo on, a
+greedy unbounded forward `STAR` scans one character at a time and records each
+position it passes as a `STAR` state with the current registers. It stops at
+the first position already recorded: every continuation from there on belongs
+to a state that has failed. This keeps a `STAR` inside a loop, such as
+`(?:a*)*b`, linear; without it each start of the inner loop would scan to the
+end of the run and back, which is quadratic.
+
+The memo counts toward the entry budget. If it grows too large it is dropped
+and matching continues without it. Patterns with backreferences cannot use it
+and rely on the step budget alone.
+
+## Unicode data
+
+All Unicode data is generated from one pinned version of the Unicode Character
+Database (18.0.0) into `_unicode_tables.py`, by `tools/unicode/generate.py`.
+Nothing comes from Python's `unicodedata`, whose version follows the
+interpreter: the library answers the same on every Python.
+
+Test262's property escape tests were generated from Unicode 17. The test
+accepts exactly the differences Unicode 18 makes: newly assigned code points,
+and a short list of property changes between the two versions, each checked
+against the UCD 18 files (see `tests/test_unicode_properties.py`).
+
+## Where JavaScript engines differ from the specification
+
+pyecma262 follows the specification, with one exception that follows V8: the
+reported index of a match from a `last_index` inside a surrogate pair under
+`u`/`v` (see "Index spaces"). `RegExp.prototype.source` is escaped as V8
+escapes it (`/` and line terminators), which the specification leaves to the
+implementation.
