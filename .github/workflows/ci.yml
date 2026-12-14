@@ -31,8 +31,10 @@ jobs:
         working-directory: native
 
   test:
-    # Every supported Python on Linux. macOS and Windows run the newest one:
-    # the native matcher is built for the stable ABI, so what they would
+    # Every supported Python on Linux, and the free-threaded build of the
+    # newest one, which cannot load stable-ABI extensions and so gets a
+    # native matcher built for it alone. macOS and Windows run the newest
+    # one: the native matcher is built for the stable ABI, so what they would
     # catch is a platform difference, not one between interpreters. Each job
     # runs the suite on the native matcher (which must have been built: the
     # build skips it quietly when it fails) and on the pure-Python one.
@@ -48,6 +50,8 @@ jobs:
             python: "3.15"
           - os: windows-latest
             python: "3.15"
+          - os: ubuntu-latest
+            python: "3.15t"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2

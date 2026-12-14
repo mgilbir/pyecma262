@@ -98,9 +98,15 @@ so the files stay reviewable and survive editors and tools that mangle them.
 
 Before relying on a new test, break the code it is meant to watch and check
 that it fails, then restore the code. In the Rust matcher, rebuild after each
-edit (`uv sync`, or `cargo build --release` in `native/` and copy
-`target/release/lib_native.so` over `src/pyecma262/_native.abi3.so`). In
-Python, disable bytecode caching: a same-size edit undone within the same
+edit: `uv sync --reinstall-package pyecma262`, or, faster,
+`PYO3_PYTHON=$PWD/.venv/bin/python cargo build --release --manifest-path
+native/Cargo.toml --features pyo3/abi3-py312` and copy
+`native/target/release/lib_native.so` over the extension in
+`src/pyecma262/` (`_native.cpython-*.so`). Without `PYO3_PYTHON`, PyO3
+builds for whichever Python it finds first, and the module may then fail to
+load; the native tests are skipped, not failed, when it is missing, so check
+`pyecma262.BACKEND` or run with `PYECMA262_BACKEND=native`, which makes a
+missing native matcher an error. In Python, disable bytecode caching: a same-size edit undone within the same
 second can otherwise leave Python running the stale bytecode of the edit.
 
 ```
