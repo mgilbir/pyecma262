@@ -1,10 +1,10 @@
 name: Wheels
 
 # Builds every distribution on each pull request and push to main, and
-# publishes them when a GitHub release is published: to TestPyPI first, then,
-# once the TestPyPI release installs and works, to PyPI. Publishing uses
-# PyPI's trusted publishing, so no token is stored anywhere; see "Releasing"
-# in CONTRIBUTING.md for the one-time setup.
+# publishes them to PyPI when a GitHub release is published, then installs the
+# release from PyPI and uses it. Publishing uses PyPI's trusted publishing, so
+# no token is stored anywhere; see "Releasing" in CONTRIBUTING.md for the
+# one-time setup.
 
 on:
   pull_request:
@@ -13,11 +13,6 @@ on:
   release:
     types: [published]
   workflow_dispatch:
-    inputs:
-      testpypi:
-        description: "Also publish to TestPyPI (a dry run; a version can be uploaded only once)"
-        type: boolean
-        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -138,54 +133,9 @@ jobs:
           sdist=$(basename dist/*.tar.gz .tar.gz)
           echo "version=${sdist#pyecma262-}" >> "$GITHUB_OUTPUT"
 
-  publish-testpypi:
-    name: Publish to TestPyPI
-    needs: check
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.testpypi)
-    runs-on: ubuntu-24.04
-    environment:
-      name: testpypi
-      url: https://test.pypi.org/p/pyecma262
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: dist-*
-          path: dist
-          merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          repository-url: https://test.pypi.org/legacy/
-
-  verify-testpypi:
-    # The release as users will get it: installed from the index, not from
-    # the files built here.
-    name: Install from TestPyPI and use it
-    needs: [check, publish-testpypi]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Install the release from TestPyPI (it can take a few minutes to appear)
-        env:
-          VERSION: ${{ needs.check.outputs.version }}
-        run: |
-          uv venv --python 3.12 /tmp/release-check
-          for attempt in $(seq 1 20); do
-            if uv pip install --python /tmp/release-check --no-cache --index-url https://test.pypi.org/simple/ --only-binary :all: "pyecma262==$VERSION"; then
-              break
-            fi
-            if [ "$attempt" -eq 20 ]; then
-              echo "::error::pyecma262==$VERSION did not become installable from TestPyPI"
-              exit 1
-            fi
-            sleep 30
-          done
-          /tmp/release-check/bin/python -I -c 'import pyecma262 as R, sys; assert R.BACKEND == "native", R.BACKEND; assert R.compile(r"(?<y>\d{4})", "u").exec("in 2026")["y"] == "2026"; print(sys.argv[1], R.BACKEND)' "$VERSION"
-
-  publish-pypi:
+  publish:
     name: Publish to PyPI
-    needs: verify-testpypi
+    needs: check
     if: github.event_name == 'release'
     runs-on: ubuntu-24.04
     environment:
@@ -200,3 +150,29 @@ jobs:
           path: dist
           merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  verify:
+    # The release as users get it, installed from PyPI rather than from the
+    # files built here. It runs after the upload, so it cannot stop a bad
+    # release, only report one: every wheel was already tested above.
+    name: Install from PyPI and use it
+    needs: [check, publish]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install the release from PyPI (it can take a few minutes to appear)
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          uv venv --python 3.12 /tmp/release-check
+          for attempt in $(seq 1 20); do
+            if uv pip install --python /tmp/release-check --no-cache --only-binary :all: "pyecma262==$VERSION"; then
+              break
+            fi
+            if [ "$attempt" -eq 20 ]; then
+              echo "::error::pyecma262==$VERSION did not become installable from PyPI"
+              exit 1
+            fi
+            sleep 30
+          done
+          /tmp/release-check/bin/python -I -c 'import pyecma262 as R, sys; assert R.BACKEND == "native", R.BACKEND; assert R.compile(r"(?<y>\d{4})", "u").exec("in 2026")["y"] == "2026"; print(sys.argv[1], R.BACKEND)' "$VERSION"

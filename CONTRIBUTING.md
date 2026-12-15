@@ -215,21 +215,22 @@ A check job then fails the run unless every expected file is there, with
 valid metadata and no Linux tag that PyPI would reject.
 
 Publishing uses PyPI's trusted publishing: PyPI trusts this workflow, so no
-API token exists anywhere. The workflow publishes to TestPyPI, installs the
-release from there and uses it, and only then publishes to PyPI.
+API token exists anywhere. After the upload, the workflow installs the release
+from PyPI and uses it. That check comes too late to stop a release, since
+every wheel was already tested before the upload; it reports a release that
+does not install as users get it.
 
 ### One-time setup
 
-1. On [pypi.org](https://pypi.org/manage/account/publishing/) and on
-   [test.pypi.org](https://test.pypi.org/manage/account/publishing/), add a
+1. On [pypi.org](https://pypi.org/manage/account/publishing/), add a
    pending trusted publisher:
    - project name: `pyecma262`
    - owner: `mgilbir`, repository: `pyecma262`
    - workflow name: `wheels.yml`
-   - environment name: `pypi` on pypi.org, `testpypi` on test.pypi.org
-2. In the repository settings, create the environments `testpypi` and
-   `pypi`. Adding yourself as a required reviewer on `pypi` makes every
-   upload to PyPI wait for your approval.
+   - environment name: `pypi`
+2. In the repository settings, create the environment `pypi`. Add yourself
+   as a required reviewer, so that every upload waits for your approval, and
+   allow deployments only from tags matching `v*`.
 
 ### Each release
 
@@ -237,6 +238,6 @@ release from there and uses it, and only then publishes to PyPI.
 2. Publish a GitHub release whose tag is `v` followed by that version, such
    as `v0.1.0`. The workflow refuses a tag that does not match.
 
-A version can be uploaded to an index only once. To try the TestPyPI half
-alone, run the workflow by hand with "Also publish to TestPyPI", using a
-version that will not be released, such as `0.1.0rc1`.
+PyPI accepts each file name only once, and a release's metadata cannot be
+edited, so a flawed release is fixed by releasing the next version. Files
+missing from a release can still be added to it.
