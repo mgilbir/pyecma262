@@ -1,7 +1,7 @@
 [project]
 name = "pyecma262"
 version = "0.1.0"
-description = "ECMAScript (JavaScript) regular expressions in pure Python, following ECMA-262"
+description = "ECMAScript (JavaScript) regular expressions for Python, following ECMA-262"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -19,12 +19,16 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
+    "Programming Language :: Rust",
     "Topic :: Text Processing",
     "Typing :: Typed",
 ]
 
 [project.urls]
 Repository = "https://github.com/mgilbir/pyecma262"
+Documentation = "https://github.com/mgilbir/pyecma262#readme"
+Issues = "https://github.com/mgilbir/pyecma262/issues"
 
 [build-system]
 requires = ["setuptools>=84.2.1", "setuptools-rust>=1.14.0"]
@@ -46,6 +50,29 @@ cache-keys = [
     { file = "native/src/**/*.rs" },
     { env = "PYECMA262_PURE" },
 ]
+
+[tool.cibuildwheel]
+# Release wheels (.github/workflows/wheels.yml). On a regular interpreter
+# the build makes one stable-ABI wheel, which cibuildwheel then installs and
+# tests on every later Python; free-threaded interpreters (cp314t, cp315t)
+# get a wheel each. 64-bit only.
+archs = ["auto64"]
+# Each wheel is tested with the native matcher required (a wheel whose
+# module failed to load would otherwise pass with the native tests skipped),
+# from a copy of the tests outside the source tree. The cross-matcher
+# fixture comparison is left to the main CI.
+test-sources = ["tests", "tools", "README.md", "pyproject.toml"]
+test-requires = ["pytest==9.2.0"]
+test-environment = { PYECMA262_BACKEND = "native" }
+test-command = [
+    "python -c \"import pyecma262 as R; assert R.BACKEND == 'native', R.BACKEND\"",
+    "python -m pytest -q -p no:cacheprovider tests -k \"not test_fixture\"",
+]
+
+[tool.cibuildwheel.linux]
+# The manylinux and musllinux images have no Rust toolchain.
+before-all = "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+environment = { PATH = "$HOME/.cargo/bin:$PATH" }
 
 [dependency-groups]
 dev = [

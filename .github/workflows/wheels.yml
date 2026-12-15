@@ -1,0 +1,202 @@
+name: Wheels
+
+# Builds every distribution on each pull request and push to main, and
+# publishes them when a GitHub release is published: to TestPyPI first, then,
+# once the TestPyPI release installs and works, to PyPI. Publishing uses
+# PyPI's trusted publishing, so no token is stored anywhere; see "Releasing"
+# in CONTRIBUTING.md for the one-time setup.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      testpypi:
+        description: "Also publish to TestPyPI (a dry run; a version can be uploaded only once)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    # One stable-ABI wheel per platform (tested on every supported Python)
+    # and one wheel per free-threaded Python, built and tested by
+    # cibuildwheel; its settings are in pyproject.toml.
+    name: Wheels (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: manylinux x86_64, os: ubuntu-24.04, build: "*-manylinux_x86_64" }
+          - { name: musllinux x86_64, os: ubuntu-24.04, build: "*-musllinux_x86_64" }
+          - { name: manylinux aarch64, os: ubuntu-24.04-arm, build: "*-manylinux_aarch64" }
+          - { name: musllinux aarch64, os: ubuntu-24.04-arm, build: "*-musllinux_aarch64" }
+          - { name: macOS arm64, os: macos-26, build: "*" }
+          - { name: macOS x86_64, os: macos-26-intel, build: "*" }
+          - { name: Windows x64, os: windows-2025, build: "*" }
+          - { name: Windows arm64, os: windows-11-arm, build: "*" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
+        env:
+          CIBW_BUILD: ${{ matrix.build }}
+        with:
+          output-dir: wheelhouse
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-wheels-${{ strategy.job-index }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  source:
+    # The sdist, and the pure-Python wheel that pip falls back to where no
+    # native wheel fits (instead of needing a Rust toolchain for the sdist).
+    name: Source and pure-Python distributions
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Check that the release tag is v + the package version
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::release tag '$TAG' does not match the package version '$version' (expected 'v$version')"
+            exit 1
+          fi
+      - run: uv build --sdist --out-dir dist
+      - run: uv build --wheel --out-dir dist
+        env:
+          PYECMA262_PURE: "1"
+      - name: Install the pure wheel alone and use it
+        run: |
+          uv venv --python 3.12 /tmp/pure-check
+          uv pip install --python /tmp/pure-check dist/*-py3-none-any.whl
+          /tmp/pure-check/bin/python -I -c 'import pyecma262 as R; assert R.BACKEND == "python", R.BACKEND; assert R.compile(r"(?<y>\d{4})", "u").exec("in 2026")["y"] == "2026"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-source
+          path: dist/*
+          if-no-files-found: error
+
+  check:
+    # Everything that would be uploaded, checked together: the metadata, and
+    # the exact set of files, so that a platform that silently produced no
+    # wheel (or the wrong kind) stops the release.
+    name: Check the distributions
+    needs: [wheels, source]
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.files.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uvx twine==7.0.0 check --strict dist/*
+      - name: Check the set of files
+        id: files
+        run: |
+          ls -l dist
+          count() { find dist -name "$1" | wc -l; }
+          fail=0
+          expect() {
+            if [ "$(count "$1")" -ne "$2" ]; then
+              echo "::error::expected $2 file(s) matching $1, found $(count "$1")"
+              fail=1
+            fi
+          }
+          expect '*.tar.gz' 1
+          expect '*-py3-none-any.whl' 1
+          # One stable-ABI wheel per platform, and one per free-threaded
+          # Python (3.14t, 3.15t) per platform: 8 platforms.
+          expect '*-cp312-abi3-*.whl' 8
+          expect '*-cp314-cp314t-*.whl' 8
+          expect '*-cp315-cp315t-*.whl' 8
+          expect '*.whl' 25
+          # PyPI accepts only manylinux/musllinux Linux wheels.
+          expect '*-linux_*.whl' 0
+          [ "$fail" -eq 0 ]
+          sdist=$(basename dist/*.tar.gz .tar.gz)
+          echo "version=${sdist#pyecma262-}" >> "$GITHUB_OUTPUT"
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: check
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.testpypi)
+    runs-on: ubuntu-24.04
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/pyecma262
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  verify-testpypi:
+    # The release as users will get it: installed from the index, not from
+    # the files built here.
+    name: Install from TestPyPI and use it
+    needs: [check, publish-testpypi]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install the release from TestPyPI (it can take a few minutes to appear)
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          uv venv --python 3.12 /tmp/release-check
+          for attempt in $(seq 1 20); do
+            if uv pip install --python /tmp/release-check --no-cache --index-url https://test.pypi.org/simple/ --only-binary :all: "pyecma262==$VERSION"; then
+              break
+            fi
+            if [ "$attempt" -eq 20 ]; then
+              echo "::error::pyecma262==$VERSION did not become installable from TestPyPI"
+              exit 1
+            fi
+            sleep 30
+          done
+          /tmp/release-check/bin/python -I -c 'import pyecma262 as R, sys; assert R.BACKEND == "native", R.BACKEND; assert R.compile(r"(?<y>\d{4})", "u").exec("in 2026")["y"] == "2026"; print(sys.argv[1], R.BACKEND)' "$VERSION"
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: verify-testpypi
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pyecma262
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
