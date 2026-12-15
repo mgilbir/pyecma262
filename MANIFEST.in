@@ -1,0 +1,4 @@
+include native/Cargo.toml native/Cargo.lock
+recursive-include native/src *.rs
+include src/pyecma262/py.typed src/pyecma262/*.pyi
+prune tests
