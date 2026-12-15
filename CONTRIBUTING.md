@@ -194,3 +194,50 @@ the UCD files before it is listed as expected.
 
 Keep commits focused, and describe what changed and why. Include the evidence:
 which tests cover the change, and that they fail without it.
+
+## Releasing
+
+`.github/workflows/wheels.yml` builds every distribution on each pull request
+and push to `main`, and publishes them when a GitHub release is published.
+Each run makes:
+
+- one stable-ABI wheel per platform, which cibuildwheel tests on every
+  supported Python, and one wheel per free-threaded Python (3.14t, 3.15t) per
+  platform. The platforms are manylinux and musllinux on x86_64 and aarch64,
+  macOS on arm64 and x86_64, and Windows on x64 and arm64.
+- the sdist, and a pure-Python wheel that pip falls back to where no native
+  wheel fits, instead of building the sdist, which needs Rust.
+
+Each native wheel is installed and tested with `PYECMA262_BACKEND=native`,
+so a wheel whose module does not load fails instead of skipping the native
+tests. The settings are under `[tool.cibuildwheel]` in `pyproject.toml`.
+A check job then fails the run unless every expected file is there, with
+valid metadata and no Linux tag that PyPI would reject.
+
+Publishing uses PyPI's trusted publishing: PyPI trusts this workflow, so no
+API token exists anywhere. After the upload, the workflow installs the release
+from PyPI and uses it. That check comes too late to stop a release, since
+every wheel was already tested before the upload; it reports a release that
+does not install as users get it.
+
+### One-time setup
+
+1. On [pypi.org](https://pypi.org/manage/account/publishing/), add a
+   pending trusted publisher:
+   - project name: `pyecma262`
+   - owner: `mgilbir`, repository: `pyecma262`
+   - workflow name: `wheels.yml`
+   - environment name: `pypi`
+2. In the repository settings, create the environment `pypi`. Add yourself
+   as a required reviewer, so that every upload waits for your approval, and
+   allow deployments only from tags matching `v*`.
+
+### Each release
+
+1. Set `version` in `pyproject.toml` and merge that to `main`.
+2. Publish a GitHub release whose tag is `v` followed by that version, such
+   as `v0.1.0`. The workflow refuses a tag that does not match.
+
+PyPI accepts each file name only once, and a release's metadata cannot be
+edited, so a flawed release is fixed by releasing the next version. Files
+missing from a release can still be added to it.

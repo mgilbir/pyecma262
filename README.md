@@ -280,10 +280,15 @@ runs it on both):
   charged, including under budgets cut to just below what an operation needs.
 
 The tests have been checked to fail when bugs are planted in either matcher.
-See [CONTRIBUTING.md](CONTRIBUTING.md) to run and regenerate them, and
-[docs/architecture.md](docs/architecture.md) for how the engine works.
+See
+[CONTRIBUTING.md](https://github.com/mgilbir/pyecma262/blob/main/CONTRIBUTING.md)
+to run and regenerate them, and
+[docs/architecture.md](https://github.com/mgilbir/pyecma262/blob/main/docs/architecture.md)
+for how the engine works.
 
 ## License
 
-MIT License - see [LICENSE](LICENSE). The test data extracted from Test262 is
-under Test262's own license, in `tests/data/TEST262_LICENSE`.
+MIT License - see
+[LICENSE](https://github.com/mgilbir/pyecma262/blob/main/LICENSE). The test
+data extracted from Test262 is under Test262's own license, in
+`tests/data/TEST262_LICENSE`.
